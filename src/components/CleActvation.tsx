@@ -1,4 +1,5 @@
-// frontend/src/components/CleActivation.tsx
+// frontend/src/components/CleActivation.tsx - AVEC NORMALISATION
+
 import { useState, useEffect } from "react";
 import { invoke } from '@tauri-apps/api/core';
 import EtablissementForm, { EtablissementInfo } from './EtablissementForm';
@@ -12,7 +13,7 @@ interface ActivationKey {
   id: number;
   key: string;
   school: string;
-  plan: string;  // ← DYNAMIQUE - récupéré depuis la DB
+  plan: string;
   status: "active" | "expired" | "suspended" | "revoked";
   created: string;
   expires: string;
@@ -188,14 +189,6 @@ const STATUS_ACCENT: Record<ActivationKey["status"], string> = {
   revoked:"#f85149" 
 };
 
-const DUREE_LABELS: Record<string, number> = {
-  "MENSUEL": 30,
-  "TRIMESTRIEL": 90,
-  "SEMESTRIEL": 180,
-  "ANNUEL": 365,
-  "A_VIE": 36500
-};
-
 function seg(): string { return Math.random().toString(36).substring(2,6).toUpperCase(); }
 function genKey(): string { return `SCO-2025-${seg()}-${seg()}`; }
 
@@ -211,8 +204,53 @@ function getPlanCls(plan: string): string {
   if (lowerPlan === "enterprise") {
     return "bg-[rgba(56,139,253,0.08)] text-[#388bfd] border border-[rgba(56,139,253,0.25)]";
   }
-  // Basic ou autre
   return "bg-[#1c2330] text-[#484f58] border border-[#21262d]";
+}
+
+// ================================================================
+// ✅ FONCTION DE NORMALISATION
+// ================================================================
+
+/**
+ * ✅ Normalise les valeurs de l'établissement pour correspondre aux CHECK constraints de la base de données
+ * - Met les valeurs en MAJUSCULES
+ * - Corrige les valeurs invalides avec des valeurs par défaut
+ */
+function normalizeEtablissementInfo(etablissement: EtablissementInfo): EtablissementInfo {
+  // Normaliser les champs qui ont des CHECK constraints
+  const type_etablissement = (etablissement.type_etablissement || 'PRIVE').toUpperCase();
+  const statut_juridique = (etablissement.statut_juridique || 'AUTRE').toUpperCase();
+  const statut = (etablissement.statut || 'ACTIF').toUpperCase();
+  
+  // Forcer les valeurs valides si nécessaire
+  const validTypes = ['PUBLIC', 'PRIVE', 'MIXTE'];
+  const validJuridique = ['SARL', 'SA', 'ASSOCIATION', 'GIE', 'AUTRE'];
+  const validStatut = ['ACTIF', 'INACTIF', 'EN_ATTENTE'];
+  
+  return {
+    id_etablissement: etablissement.id_etablissement || '',
+    nom: etablissement.nom || '',
+    sigle: etablissement.sigle || null,
+    numero_agrement: etablissement.numero_agrement || '',
+    numero_fiscal: etablissement.numero_fiscal || '',
+    registre_commerciale: etablissement.registre_commerciale || null,
+    type_etablissement: validTypes.includes(type_etablissement) ? type_etablissement : 'PRIVE',
+    statut_juridique: validJuridique.includes(statut_juridique) ? statut_juridique : 'AUTRE',
+    pays: etablissement.pays || "Côte d'Ivoire",
+    region: etablissement.region || 'Abidjan',
+    ville: etablissement.ville || 'Abidjan',
+    commune: etablissement.commune || null,
+    quartier: etablissement.quartier || null,
+    adresse: etablissement.adresse || 'N/A',
+    code_postal: etablissement.code_postal || null,
+    telephone_principal: etablissement.telephone_principal || '00000000',
+    telephone_secondaire: etablissement.telephone_secondaire || null,
+    email: etablissement.email || null,
+    site_web: etablissement.site_web || null,
+    annee_scolaire_debut: etablissement.annee_scolaire_debut || '2025',
+    annee_scolaire_fin: etablissement.annee_scolaire_fin || '2026',
+    statut: validStatut.includes(statut) ? statut : 'ACTIF',
+  };
 }
 
 // ================================================================
@@ -262,7 +300,7 @@ function Checkbox({ checked, onChange }: CheckboxProps) {
 function KeyCard({ k, selected, onSelect, onDetail, onCopy, onSuspend, onReactivate, onRevoke, onExport }: KeyCardProps) {
   const pct = Math.min(k.uses/k.maxUses*100,100);
   const usageColor = pct>85?"#f85149":pct>60?"#d29922":"#388bfd";
-  const planCls = getPlanCls(k.plan);  // ✅ Utilisation de la fonction dynamique
+  const planCls = getPlanCls(k.plan);
 
   return (
     <div className={`bg-[#0d1117] flex flex-col transition-colors duration-150 cursor-pointer relative ${selected ? "bg-[rgba(56,139,253,0.08)]" : ""}`} onClick={() => onDetail(k)}>
@@ -360,27 +398,30 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
   const [offres, setOffres] = useState<Offre[]>([]);
   const [offresLoading, setOffresLoading] = useState<boolean>(true);
   
-  // ✅ État pour les plans disponibles (extraits dynamiquement des offres)
+  // ✅ État pour les plans disponibles
   const [availablePlans, setAvailablePlans] = useState<string[]>([]);
   
   // État pour les données du formulaire d'établissement
   const [etablissementData, setEtablissementData] = useState<EtablissementInfo | null>(null);
   const [isEtablissementStep, setIsEtablissementStep] = useState(false);
   
-  // ✅ SUPPRIMER "school" du formulaire
+  // ✅ FormData - SUPPRESSION de expires et maxUses
   const [form, setForm] = useState<FormData>({
-    school: "",  // ← Gardé mais caché, utilisé pour la compatibilité
+    school: "",
     offre_id: "",
     plan: "Basic",
-    expires: "",
-    maxUses: "150",
     hwLock: true,
     twoFa: true,
     ipRestrict: false,
+    ipRange: "",
     autoRevoke: false,
     activationMethod: "online",
     note: ""
   });
+
+  // ✅ NOUVEAUX ÉTATS POUR LA DATE CALCULÉE
+  const [calculatedExpiry, setCalculatedExpiry] = useState<string | null>(null);
+  const [calculatedDays, setCalculatedDays] = useState<number | null>(null);
 
   const PER_PAGE = 9;
 
@@ -406,21 +447,17 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
     }
   };
 
-  // ✅ Charger les offres et extraire les plans dynamiquement
+  // ✅ Charger les offres
   const loadOffres = async () => {
     try {
       setOffresLoading(true);
       const result = await invoke<{ success: boolean; data: Offre[] }>('get_offres_publiques');
       if (result && result.success && result.data && result.data.length > 0) {
         setOffres(result.data);
-        
-        // ✅ Extraire les plans uniques depuis les offres
         const plans = result.data
           .map(o => o.nom)
           .filter((v, i, a) => a.indexOf(v) === i);
         setAvailablePlans(plans);
-        
-        // ✅ Définir le premier plan comme sélectionné si disponible
         if (plans.length > 0) {
           setForm(prev => ({ 
             ...prev, 
@@ -477,7 +514,7 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
     }
   };
 
-  // ✅ CRÉER une licence avec les infos d'établissement
+  // ✅ CRÉER une licence avec normalisation des valeurs
   const handleGenerateWithEtablissement = async (etablissement: EtablissementInfo) => {
     try {
       if (!form.offre_id) {
@@ -485,37 +522,39 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
         return;
       }
 
-      const selectedOffre = offres.find(o => o.offre_id === form.offre_id);
-
       showToast('Création de la licence...', 'blue');
       
-      let expiresAt = form.expires;
-      if (!expiresAt && selectedOffre) {
-        const days = DUREE_LABELS[selectedOffre.duree] || 365;
-        const date = new Date();
-        date.setDate(date.getDate() + days);
-        expiresAt = date.toISOString().split('T')[0];
-      }
-
-      // ✅ Utiliser les données de l'établissement pour school_name
+      // ✅ Normaliser les valeurs de l'établissement avant envoi
+      const normalizedEtablissement = normalizeEtablissementInfo(etablissement);
+      
       const result = await invoke('create_licence', {
         data: {
-          school_name: etablissement.nom,
-          plan: selectedOffre?.nom || form.plan,
+          school_name: normalizedEtablissement.nom,
+          plan: form.plan,
           offre_id: form.offre_id,
-          expires_at: expiresAt || new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-          max_uses: parseInt(form.maxUses) || 150,
           hw_lock: form.hwLock,
           two_fa: form.twoFa,
           ip_restrict: form.ipRestrict,
+          ip_range: form.ipRange,
           activation_method: form.activationMethod,
           note: form.note || "Générée depuis l'interface",
-          etablissement: etablissement
+          etablissement: normalizedEtablissement
         }
       });
       
-      console.log('✅ Licence créée avec établissement:', result);
-      showToast('✅ Licence générée avec succès', 'green');
+      console.log('✅ Licence créée:', result);
+      
+      // ✅ RÉCUPÉRER LA DATE CALCULÉE PAR LE BACKEND
+      if (result.expires_at) {
+        setCalculatedExpiry(result.expires_at);
+        setCalculatedDays(result.days);
+        console.log('📅 Date d\'expiration calculée:', result.expires_at);
+        console.log('📅 Jours:', result.days);
+        showToast(`✅ Licence générée - Expire le ${new Date(result.expires_at).toLocaleDateString('fr-FR')}`, 'green');
+      } else {
+        showToast('✅ Licence générée avec succès', 'green');
+      }
+      
       setModal(null);
       setIsEtablissementStep(false);
       setEtablissementData(null);
@@ -673,8 +712,6 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
         <select className="h-[34px] bg-[#0d1117] border border-[#21262d] text-[#8b949e] font-['IBM_Plex_Sans'] text-xs px-2.5 cursor-pointer outline-none appearance-none transition-colors duration-150 focus:border-[#388bfd] focus:text-[#e6edf3]" value={filterStatus} onChange={e => { setFilterStatus(e.target.value); setPage(1); }}>
           <option value="all">Tous statuts</option><option value="active">Actives</option><option value="expired">Expirées</option><option value="suspended">Suspendues</option>
         </select>
-        
-        {/* ✅ Filtre des plans DYNAMIQUE */}
         <select 
           className="h-[34px] bg-[#0d1117] border border-[#21262d] text-[#8b949e] font-['IBM_Plex_Sans'] text-xs px-2.5 cursor-pointer outline-none appearance-none transition-colors duration-150 focus:border-[#388bfd] focus:text-[#e6edf3]" 
           value={filterPlan} 
@@ -685,7 +722,6 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
             <option key={plan} value={plan}>{plan}</option>
           ))}
         </select>
-        
         <select className="h-[34px] bg-[#0d1117] border border-[#21262d] text-[#8b949e] font-['IBM_Plex_Sans'] text-xs px-2.5 cursor-pointer outline-none appearance-none transition-colors duration-150 focus:border-[#388bfd] focus:text-[#e6edf3]" value={filterMethod} onChange={e => { setFilterMethod(e.target.value); setPage(1); }}>
           <option value="all">Toutes méthodes</option><option value="online">En ligne</option><option value="usb">Clé USB</option><option value="file">Fichier</option>
         </select>
@@ -856,7 +892,7 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
             <div className="p-5">
               {!isEtablissementStep ? (
                 <>
-                  {/* ✅ Message informatif à la place du champ établissement */}
+                  {/* ✅ Message informatif */}
                   <div className="bg-[rgba(56,139,253,0.08)] border border-[rgba(56,139,253,0.25)] p-3 mb-4">
                     <p className="text-xs text-[#8b949e] flex items-start gap-1.5">
                       <FiAlertCircle className="inline flex-shrink-0 mt-0.5 text-[#388bfd]" size={14} />
@@ -897,27 +933,29 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
                     </select>
                   </div>
 
-                  {/* Max utilisateurs + Expiration */}
-                  <div className="grid grid-cols-2 gap-3 mb-3.5">
-                    <div>
-                      <div className="text-[11px] font-semibold tracking-[0.6px] uppercase text-[#484f58] mb-1.5">Max utilisateurs</div>
-                      <input 
-                        className="w-full bg-[#090c10] border border-[#21262d] p-2 text-[#e6edf3] font-['IBM_Plex_Sans'] text-[13px] outline-none transition-colors duration-150 focus:border-[#388bfd]" 
-                        type="number" 
-                        value={form.maxUses} 
-                        onChange={e => setForm({ ...form, maxUses: e.target.value })}
-                      />
+                  {/* ✅ Date d'expiration - AFFICHAGE DE LA VRAIE DATE CALCULÉE */}
+                  <div className="mb-3.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.6px] uppercase text-[#484f58] mb-1.5">
+                      <Ico d={I.clock} s={11}/> Date d'expiration
                     </div>
-                    <div>
-                      <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.6px] uppercase text-[#484f58] mb-1.5">
-                        <Ico d={I.clock} s={11}/> Expiration
-                      </div>
-                      <input 
-                        className="w-full bg-[#090c10] border border-[#21262d] p-2 text-[#e6edf3] font-['IBM_Plex_Sans'] text-[13px] outline-none transition-colors duration-150 focus:border-[#388bfd]" 
-                        type="date" 
-                        value={form.expires} 
-                        onChange={e => setForm({ ...form, expires: e.target.value })}
-                      />
+                    <div className="bg-[#090c10] border border-[#21262d] p-2.5 text-[#8b949e] font-mono text-xs flex items-center justify-between">
+                      <span>
+                        {calculatedExpiry ? (
+                          new Date(calculatedExpiry).toLocaleDateString('fr-FR', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            year: 'numeric'
+                          })
+                        ) : (
+                          "⚡ Calculée automatiquement par le serveur"
+                        )}
+                      </span>
+                      <span className="text-[10px] text-[#484f58]">
+                        {calculatedDays ? `+${calculatedDays} jours` : ""}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-[#484f58] mt-1">
+                      ⚡ Calculée automatiquement selon la durée de l'offre
                     </div>
                   </div>
 
@@ -955,6 +993,25 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
                         </div>
                       ))}
                     </div>
+                    
+                    {/* ✅ Champ IP Range - visible uniquement si ipRestrict est activé */}
+                    {form.ipRestrict && (
+                      <div className="mt-3">
+                        <div className="text-[11px] font-semibold tracking-[0.6px] uppercase text-[#484f58] mb-1.5">
+                          <Ico d={I.network} s={11}/> Plage IP autorisée
+                        </div>
+                        <input
+                          className="w-full bg-[#090c10] border border-[#21262d] p-2 text-[#e6edf3] font-['IBM_Plex_Sans'] text-[13px] outline-none transition-colors duration-150 focus:border-[#388bfd]"
+                          type="text"
+                          placeholder="192.168.1.0/24"
+                          value={form.ipRange}
+                          onChange={e => setForm({ ...form, ipRange: e.target.value })}
+                        />
+                        <div className="text-[10px] text-[#484f58] mt-1">
+                          Format: IP seule (192.168.1.100) ou CIDR (192.168.1.0/24)
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Aperçu de la clé */}
@@ -983,7 +1040,6 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
                   </div>
                 </>
               ) : (
-                // Étape 2: Formulaire d'établissement
                 <EtablissementForm
                   initialData={etablissementData || undefined}
                   onComplete={handleGenerateWithEtablissement}

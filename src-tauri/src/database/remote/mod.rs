@@ -6,3 +6,4 @@ pub use repositories::licence as licence_repo;              // ✅ DÉJÀ PRÉSE
 pub use repositories::etablissement as etablissement_repo;  // ✅ AJOUTER
 pub use repositories::abonnement as abonnement_repo;        // ✅ AJOUTER
 pub use repositories::offre as offre_repo;                  // ✅ AJOUTER
+

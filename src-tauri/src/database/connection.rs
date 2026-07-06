@@ -1,4 +1,4 @@
-// src/database/connection.rs - VERSION CORRIGÉE
+// src/database/connection.rs - VERSION CORRIGÉE (chemin SQLite via DATABASE_URL)
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use std::path::PathBuf;
@@ -7,20 +7,45 @@ use log::info;
 use std::fs;
 use std::env;
 
+/// ✅ Détermine le chemin du fichier SQLite.
+/// Priorité :
+///   1. Variable d'environnement DATABASE_URL (ex: "sqlite://./Stardust.sqlite")
+///      -> utile en dev pour garder la base dans src-tauri/, configurable sans recompiler.
+///   2. À défaut, dossier AppData (comportement de production historique).
 pub async fn ensure_db_exists(app_handle: &AppHandle) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync + 'static>> {
-    // ✅ Utiliser le dossier AppData (hors du projet)
+    if let Ok(database_url) = env::var("DATABASE_URL") {
+        // ✅ On retire le préfixe de schéma ("sqlite://" ou "sqlite:") pour
+        //    ne garder que le chemin du fichier.
+        let raw_path = database_url
+            .trim_start_matches("sqlite://")
+            .trim_start_matches("sqlite:");
+
+        let db_path = PathBuf::from(raw_path);
+
+        // Si le chemin est relatif, il est résolu par rapport au répertoire de
+        // travail courant du processus (avec `cargo tauri dev`, c'est src-tauri/).
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        info!("📁 [DATABASE_URL] Database path: {}", db_path.display());
+        return Ok(db_path);
+    }
+
+    // ✅ Fallback : dossier AppData (hors du projet) — comportement de production
     let app_dir = app_handle.path()
         .app_data_dir()
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync + 'static>)?;
-    
+
     if !app_dir.exists() {
         fs::create_dir_all(&app_dir)?;
     }
-    
-    // ✅ Le fichier est dans AppData, PAS dans src-tauri
+
     let db_path = app_dir.join("Stardust.sqlite");
-    
-    info!("📁 Database path: {}", db_path.display());
+
+    info!("📁 [AppData - fallback] Database path: {}", db_path.display());
     Ok(db_path)
 }
 

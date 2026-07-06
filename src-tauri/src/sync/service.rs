@@ -1,4 +1,5 @@
-// src/sync/service.rs
+// src/sync/service.rs - VERSION CORRIGÉE AVEC CHIFFREMENT
+
 use sqlx::{SqlitePool, PgPool};
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +8,7 @@ use log::{info, error, warn};
 use anyhow::Result;
 
 use crate::sync::engine::SyncEngine;
+use crate::crypto::CryptoKeyManager;  // ✅ AJOUTÉ
 
 pub struct SyncService {
     engine: Arc<SyncEngine>,
@@ -15,8 +17,14 @@ pub struct SyncService {
 }
 
 impl SyncService {
-    pub fn new(local: SqlitePool, remote: PgPool, interval_minutes: u64) -> Self {
-        let engine = Arc::new(SyncEngine::new(local, remote));
+    pub fn new(
+        local: SqlitePool,
+        remote: PgPool,
+        interval_minutes: u64,
+        key_manager: CryptoKeyManager,  // ✅ AJOUTÉ
+    ) -> Self {
+        // ✅ Passer key_manager à SyncEngine
+        let engine = Arc::new(SyncEngine::new(local, remote, key_manager));
         
         Self {
             engine,

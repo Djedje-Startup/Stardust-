@@ -1,7 +1,11 @@
-// src/models/etablissement.rs
+// src/models/etablissement.rs - AVEC CHIFFREMENT (champs CHECK en clair)
+
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
+use anyhow::{Result, anyhow};
+use crate::crypto::{SmartEncryption, DataSensitivity};
+use log::info;
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct Etablissement {
@@ -17,7 +21,7 @@ pub struct Etablissement {
     pub region: String,
     pub ville: String,
     pub commune: Option<String>,
-    pub quartier: Option<String>,  // ✅ CORRIGÉ: quartier au lieu de quatier
+    pub quartier: Option<String>,
     pub adresse: String,
     pub code_postal: Option<String>,
     pub telephone_principal: String,
@@ -29,105 +33,326 @@ pub struct Etablissement {
     pub statut: String,
     pub date_creation: String,
     pub date_modification: Option<String>,
-    pub synced: i32,
+    pub synced: i64,
     pub sync_date: Option<String>,
 }
 
 impl Etablissement {
-    /// ✅ Vérifie si l'établissement a un ID valide
-    pub fn has_valid_id(&self) -> bool {
-        !self.id_etablissement.is_empty()
-    }
-    
-    /// ✅ Génère un UUID si l'ID est vide
+    /// ✅ Génère un ID si vide
     pub fn ensure_id(&mut self) {
         if self.id_etablissement.is_empty() {
             self.id_etablissement = Uuid::new_v4().to_string();
         }
     }
-    
-    /// ✅ Retourne une copie avec un ID garanti non vide
-    pub fn with_valid_id(&self) -> Self {
-        let mut clone = self.clone();
-        clone.ensure_id();
-        clone
+
+    /// ✅ Vérifie si l'ID est valide
+    pub fn has_valid_id(&self) -> bool {
+        !self.id_etablissement.is_empty()
     }
-    
-    /// ✅ Vérifie si l'établissement est valide pour synchronisation
-    pub fn is_valid_for_sync(&self) -> bool {
-        !self.nom.is_empty() 
-            && !self.id_etablissement.is_empty()
-            && !self.numero_agrement.is_empty()
-            && !self.numero_fiscal.is_empty()
-            && !self.telephone_principal.is_empty()
-    }
-    
-    /// ✅ Retourne un nom d'affichage
+
+    /// ✅ Retourne le nom d'affichage avec sigle
     pub fn display_name(&self) -> String {
-        match &self.sigle {
-            Some(sigle) if !sigle.is_empty() => format!("{} ({})", self.nom, sigle),
-            _ => self.nom.clone(),
+        if let Some(sigle) = &self.sigle {
+            format!("{} ({})", self.nom, sigle)
+        } else {
+            self.nom.clone()
         }
     }
-    
-    /// ✅ Retourne l'adresse complète formatée
-    pub fn full_address(&self) -> String {
-        let mut parts = Vec::new();
-        
-        if !self.adresse.is_empty() {
-            parts.push(self.adresse.clone());
-        }
-        if let Some(ref quartier) = self.quartier {
-            if !quartier.is_empty() {
-                parts.push(quartier.clone());
-            }
-        }
-        if let Some(ref commune) = self.commune {
-            if !commune.is_empty() {
-                parts.push(commune.clone());
-            }
-        }
-        if !self.ville.is_empty() {
-            parts.push(self.ville.clone());
-        }
-        if !self.region.is_empty() {
-            parts.push(self.region.clone());
-        }
-        if !self.pays.is_empty() {
-            parts.push(self.pays.clone());
-        }
-        if let Some(ref code_postal) = self.code_postal {
-            if !code_postal.is_empty() {
-                parts.push(code_postal.clone());
-            }
-        }
-        
-        parts.join(", ")
-    }
-    
-    /// ✅ Retourne le numéro de téléphone formaté
+
+    /// ✅ Formate le numéro de téléphone
     pub fn formatted_phone(&self) -> String {
         let phone = self.telephone_principal.trim();
-        // Si le numéro commence par 0, ajouter +225 (Côte d'Ivoire)
-        if phone.starts_with('0') && phone.len() == 10 {
+        if phone.starts_with('+') {
+            phone.to_string()
+        } else if phone.starts_with('0') {
             format!("+225{}", &phone[1..])
-        } else if phone.len() == 9 && phone.chars().all(|c| c.is_ascii_digit()) {
-            format!("+225{}", phone)
-        } else if phone.starts_with('+') {
-            phone.to_string()
         } else {
-            phone.to_string()
+            format!("+225{}", phone)
         }
     }
-    
+
     /// ✅ Vérifie si l'établissement est actif
     pub fn is_active(&self) -> bool {
-        self.statut.to_uppercase() == "ACTIF" || self.statut.to_uppercase() == "ACTIVE"
+        self.statut == "ACTIF"
     }
-    
-    /// ✅ Vérifie si l'établissement est synchronisé
-    pub fn is_synced(&self) -> bool {
-        self.synced == 1
+
+    /// ✅ Chiffre l'établissement pour stockage (champs CHECK en clair)
+    pub fn encrypt(&self, key: &[u8]) -> Result<EtablissementEncrypted> {
+        // ✅ Normaliser les valeurs AVANT stockage
+        let type_etablissement = self.type_etablissement.to_uppercase();
+        let statut_juridique = self.statut_juridique.to_uppercase();
+        let statut = self.statut.to_uppercase();
+        
+        // ✅ Forcer les valeurs valides
+        let type_etablissement = if ["PUBLIC", "PRIVE", "MIXTE"].contains(&type_etablissement.as_str()) {
+            type_etablissement
+        } else {
+            "PRIVE".to_string()
+        };
+        
+        let statut_juridique = if ["SARL", "SA", "ASSOCIATION", "GIE", "AUTRE"].contains(&statut_juridique.as_str()) {
+            statut_juridique
+        } else {
+            "AUTRE".to_string()
+        };
+        
+        let statut = if ["ACTIF", "INACTIF", "EN_ATTENTE"].contains(&statut.as_str()) {
+            statut
+        } else {
+            "ACTIF".to_string()
+        };
+        
+        info!("🔐 ENCRYPT - Valeurs normalisées (en clair):");
+        info!("   type_etablissement: '{}'", type_etablissement);
+        info!("   statut_juridique: '{}'", statut_juridique);
+        info!("   statut: '{}'", statut);
+        
+        Ok(EtablissementEncrypted {
+            id_etablissement: self.id_etablissement.clone(),
+            // ✅ Champs chiffrés
+            nom: SmartEncryption::encrypt_smart(self.nom.as_bytes(), DataSensitivity::Sensitive, key)?,
+            sigle: self.sigle.as_ref()
+                .map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key))
+                .transpose()?,
+            numero_agrement: SmartEncryption::encrypt_smart(self.numero_agrement.as_bytes(), DataSensitivity::Sensitive, key)?,
+            numero_fiscal: SmartEncryption::encrypt_smart(self.numero_fiscal.as_bytes(), DataSensitivity::Sensitive, key)?,
+            registre_commerciale: self.registre_commerciale.as_ref()
+                .map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key))
+                .transpose()?,
+            // ❌ EN CLAIR (CHECK constraints)
+            type_etablissement: type_etablissement,
+            statut_juridique: statut_juridique,
+            // ✅ Champs chiffrés
+            pays: SmartEncryption::encrypt_smart(self.pays.as_bytes(), DataSensitivity::Sensitive, key)?,
+            region: SmartEncryption::encrypt_smart(self.region.as_bytes(), DataSensitivity::Sensitive, key)?,
+            ville: SmartEncryption::encrypt_smart(self.ville.as_bytes(), DataSensitivity::Sensitive, key)?,
+            commune: self.commune.as_ref()
+                .map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key))
+                .transpose()?,
+            quartier: self.quartier.as_ref()
+                .map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key))
+                .transpose()?,
+            adresse: SmartEncryption::encrypt_smart(self.adresse.as_bytes(), DataSensitivity::Sensitive, key)?,
+            code_postal: self.code_postal.as_ref()
+                .map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key))
+                .transpose()?,
+            telephone_principal: SmartEncryption::encrypt_smart(self.telephone_principal.as_bytes(), DataSensitivity::Sensitive, key)?,
+            telephone_secondaire: self.telephone_secondaire.as_ref()
+                .map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key))
+                .transpose()?,
+            email: self.email.as_ref()
+                .map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key))
+                .transpose()?,
+            site_web: self.site_web.as_ref()
+                .map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Public, key))
+                .transpose()?,
+            annee_scolaire_debut: SmartEncryption::encrypt_smart(self.annee_scolaire_debut.as_bytes(), DataSensitivity::Public, key)?,
+            annee_scolaire_fin: SmartEncryption::encrypt_smart(self.annee_scolaire_fin.as_bytes(), DataSensitivity::Public, key)?,
+            // ❌ EN CLAIR (CHECK constraints)
+            statut: statut,
+            // ✅ Champs chiffrés
+            date_creation: SmartEncryption::encrypt_smart(self.date_creation.as_bytes(), DataSensitivity::Public, key)?,
+            date_modification: self.date_modification.as_ref()
+                .map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Public, key))
+                .transpose()?,
+            synced: self.synced,
+            sync_date: self.sync_date.clone(),
+        })
+    }
+}
+
+// ================================================================
+// VERSION CHIFFRÉE POUR LE STOCKAGE
+// ================================================================
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct EtablissementEncrypted {
+    // ✅ id_etablissement reste en clair (identifiant)
+    pub id_etablissement: String,
+    // ✅ Champs chiffrés
+    pub nom: Vec<u8>,
+    pub sigle: Option<Vec<u8>>,
+    pub numero_agrement: Vec<u8>,
+    pub numero_fiscal: Vec<u8>,
+    pub registre_commerciale: Option<Vec<u8>>,
+    // ❌ EN CLAIR (CHECK constraints)
+    pub type_etablissement: String,
+    pub statut_juridique: String,
+    // ✅ Champs chiffrés
+    pub pays: Vec<u8>,
+    pub region: Vec<u8>,
+    pub ville: Vec<u8>,
+    pub commune: Option<Vec<u8>>,
+    pub quartier: Option<Vec<u8>>,
+    pub adresse: Vec<u8>,
+    pub code_postal: Option<Vec<u8>>,
+    pub telephone_principal: Vec<u8>,
+    pub telephone_secondaire: Option<Vec<u8>>,
+    pub email: Option<Vec<u8>>,
+    pub site_web: Option<Vec<u8>>,
+    pub annee_scolaire_debut: Vec<u8>,
+    pub annee_scolaire_fin: Vec<u8>,
+    // ❌ EN CLAIR (CHECK constraints)
+    pub statut: String,
+    // ✅ Champs chiffrés
+    pub date_creation: Vec<u8>,
+    pub date_modification: Option<Vec<u8>>,
+    // ✅ Ces champs restent en clair (compteurs/dates)
+    pub synced: i64,
+    pub sync_date: Option<String>,
+}
+
+impl EtablissementEncrypted {
+    /// ✅ Fonction helper : essaye de déchiffrer, sinon garde en clair
+    fn decrypt_or_raw(data: &[u8], key: &[u8]) -> Result<Vec<u8>> {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        
+        // Vérifier si les données ressemblent à du texte UTF-8
+        if let Ok(s) = std::str::from_utf8(data) {
+            // Si c'est du texte valide, c'est probablement en clair
+            if s.chars().all(|c| c.is_ascii() || c.is_alphabetic() || c.is_numeric() || c.is_whitespace() || c == '_' || c == '-' || c == ':' || c == '@' || c == '.') {
+                return Ok(data.to_vec());
+            }
+        }
+        
+        // Essayer de déchiffrer
+        match SmartEncryption::decrypt_smart(data, key) {
+            Ok((decrypted, _)) => Ok(decrypted),
+            Err(e) => {
+                log::warn!("⚠️ Erreur déchiffrement, utilisation des données brutes: {}", e);
+                Ok(data.to_vec())
+            }
+        }
+    }
+
+    /// ✅ Déchiffre l'établissement
+    pub fn decrypt(&self, key: &[u8]) -> Result<Etablissement> {
+        let nom_bytes = Self::decrypt_or_raw(&self.nom, key)?;
+        let nom = String::from_utf8(nom_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.nom).to_string());
+
+        let sigle = if let Some(ref s) = self.sigle {
+            let dec = Self::decrypt_or_raw(s, key)?;
+            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+        } else { None };
+
+        let numero_agrement_bytes = Self::decrypt_or_raw(&self.numero_agrement, key)?;
+        let numero_agrement = String::from_utf8(numero_agrement_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.numero_agrement).to_string());
+
+        let numero_fiscal_bytes = Self::decrypt_or_raw(&self.numero_fiscal, key)?;
+        let numero_fiscal = String::from_utf8(numero_fiscal_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.numero_fiscal).to_string());
+
+        let registre_commerciale = if let Some(ref s) = self.registre_commerciale {
+            let dec = Self::decrypt_or_raw(s, key)?;
+            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+        } else { None };
+
+        // ✅ EN CLAIR
+        let type_etablissement = self.type_etablissement.clone();
+        let statut_juridique = self.statut_juridique.clone();
+
+        let pays_bytes = Self::decrypt_or_raw(&self.pays, key)?;
+        let pays = String::from_utf8(pays_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.pays).to_string());
+
+        let region_bytes = Self::decrypt_or_raw(&self.region, key)?;
+        let region = String::from_utf8(region_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.region).to_string());
+
+        let ville_bytes = Self::decrypt_or_raw(&self.ville, key)?;
+        let ville = String::from_utf8(ville_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.ville).to_string());
+
+        let commune = if let Some(ref s) = self.commune {
+            let dec = Self::decrypt_or_raw(s, key)?;
+            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+        } else { None };
+
+        let quartier = if let Some(ref s) = self.quartier {
+            let dec = Self::decrypt_or_raw(s, key)?;
+            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+        } else { None };
+
+        let adresse_bytes = Self::decrypt_or_raw(&self.adresse, key)?;
+        let adresse = String::from_utf8(adresse_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.adresse).to_string());
+
+        let code_postal = if let Some(ref s) = self.code_postal {
+            let dec = Self::decrypt_or_raw(s, key)?;
+            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+        } else { None };
+
+        let telephone_principal_bytes = Self::decrypt_or_raw(&self.telephone_principal, key)?;
+        let telephone_principal = String::from_utf8(telephone_principal_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.telephone_principal).to_string());
+
+        let telephone_secondaire = if let Some(ref s) = self.telephone_secondaire {
+            let dec = Self::decrypt_or_raw(s, key)?;
+            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+        } else { None };
+
+        let email = if let Some(ref s) = self.email {
+            let dec = Self::decrypt_or_raw(s, key)?;
+            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+        } else { None };
+
+        let site_web = if let Some(ref s) = self.site_web {
+            let dec = Self::decrypt_or_raw(s, key)?;
+            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+        } else { None };
+
+        let annee_scolaire_debut_bytes = Self::decrypt_or_raw(&self.annee_scolaire_debut, key)?;
+        let annee_scolaire_debut = String::from_utf8(annee_scolaire_debut_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.annee_scolaire_debut).to_string());
+
+        let annee_scolaire_fin_bytes = Self::decrypt_or_raw(&self.annee_scolaire_fin, key)?;
+        let annee_scolaire_fin = String::from_utf8(annee_scolaire_fin_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.annee_scolaire_fin).to_string());
+
+        // ✅ EN CLAIR
+        let statut = self.statut.clone();
+
+        let date_creation_bytes = Self::decrypt_or_raw(&self.date_creation, key)?;
+        let date_creation = String::from_utf8(date_creation_bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&self.date_creation).to_string());
+
+        let date_modification = if let Some(ref s) = self.date_modification {
+            let dec = Self::decrypt_or_raw(s, key)?;
+            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+        } else { None };
+
+        Ok(Etablissement {
+            id_etablissement: self.id_etablissement.clone(),
+            nom,
+            sigle,
+            numero_agrement,
+            numero_fiscal,
+            registre_commerciale,
+            type_etablissement,
+            statut_juridique,
+            pays,
+            region,
+            ville,
+            commune,
+            quartier,
+            adresse,
+            code_postal,
+            telephone_principal,
+            telephone_secondaire,
+            email,
+            site_web,
+            annee_scolaire_debut,
+            annee_scolaire_fin,
+            statut,
+            date_creation,
+            date_modification,
+            synced: self.synced,
+            sync_date: self.sync_date.clone(),
+        })
     }
 }
 
@@ -135,7 +360,6 @@ impl Etablissement {
 // EtablissementInfo - Version simplifiée pour les fichiers .licpkg
 // ================================================================
 
-/// ✅ Version simplifiée de Etablissement pour le fichier .licpkg
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct EtablissementInfo {
     pub id_etablissement: String,
@@ -144,13 +368,13 @@ pub struct EtablissementInfo {
     pub numero_agrement: String,
     pub numero_fiscal: String,
     pub registre_commerciale: Option<String>,
-    pub type_etablissement: String,  // PUBLIC, PRIVE, MIXTE
-    pub statut_juridique: String,     // SARL, SA, ASSOCIATION, GIE, AUTRE
+    pub type_etablissement: String,
+    pub statut_juridique: String,
     pub pays: String,
     pub region: String,
     pub ville: String,
     pub commune: Option<String>,
-    pub quartier: Option<String>,  // ✅ CORRIGÉ: quartier au lieu de quatier
+    pub quartier: Option<String>,
     pub adresse: String,
     pub code_postal: Option<String>,
     pub telephone_principal: String,
@@ -163,7 +387,7 @@ pub struct EtablissementInfo {
 }
 
 impl EtablissementInfo {
-    /// ✅ Convertit EtablissementInfo en Etablissement
+    /// ✅ Convertit en Etablissement complet
     pub fn to_etablissement(&self) -> Etablissement {
         let now = chrono::Utc::now().to_rfc3339();
         
@@ -197,14 +421,14 @@ impl EtablissementInfo {
         }
     }
     
-    /// ✅ Génère un ID si vide
+    /// ✅ Assure que l'ID existe
     pub fn ensure_id(&mut self) {
         if self.id_etablissement.is_empty() {
             self.id_etablissement = Uuid::new_v4().to_string();
         }
     }
     
-    /// ✅ Vérifie si l'établissement est valide
+    /// ✅ Vérifie la validité des données
     pub fn is_valid(&self) -> bool {
         !self.nom.is_empty() 
             && !self.id_etablissement.is_empty()

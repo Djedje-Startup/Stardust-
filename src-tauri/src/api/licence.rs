@@ -1,15 +1,18 @@
-// src/api/licence.rs
-use actix_web::{web, HttpResponse, Responder};
+// src/api/licence.rs - VERSION COMPLÈTE AVEC CHIFFREMENT (CORRIGÉ)
+
+use actix_web::{web, HttpResponse, Responder, HttpRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Row};
-use chrono::Utc;
+use chrono::{Utc, Duration};
 use uuid::Uuid;
 use log::{info, error, warn}; 
 use std::sync::Arc;
 
 use crate::models::licence::{ActivationRequest, ActivationResponse, LicenseDetails};
 use crate::crypto::ed25519::LicenseSigner;
+use crate::crypto::{CryptoKeyManager, SmartEncryption, DataSensitivity};
+use crate::utils::ip::{cidr_contains_ip, is_ip_allowed};
 
 // ================================================================
 // REQUÊTES
@@ -24,12 +27,71 @@ pub struct ActiverLicenceRequest {
 #[derive(Debug, Deserialize)]
 pub struct UpdateLicenceStatusRequest {
     pub licence_key: String,
-    pub statut: String,  // 'ACTIVE', 'EXPIRED', 'SUSPENDED', 'REVOKED'
+    pub statut: String,
     pub date_expiration: Option<String>,
 }
 
 // ================================================================
-// ✅ NOUVELLE REQUÊTE POUR LA VALIDATION DE CHALLENGE
+// REQUÊTE CHIFFRÉE POUR LA SYNC LICENCE
+// ================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct SyncLicenceEncryptedRequest {
+    pub licence_key: Vec<u8>,           // 🔐 CHIFFRÉ
+    pub statut: Vec<u8>,                // 🔐 CHIFFRÉ
+    pub date_expiration: Option<Vec<u8>>, // 🔐 CHIFFRÉ
+    pub id_etablissement: Option<Vec<u8>>, // 🔐 CHIFFRÉ
+    pub type_licence: Vec<u8>,          // 🔐 CHIFFRÉ
+    pub duree: Vec<u8>,                 // 🔐 CHIFFRÉ
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SyncLicenceRequest {
+    pub licence_key: String,
+    pub statut: String,
+    pub date_expiration: Option<String>,
+    pub id_etablissement: Option<String>,
+    pub type_licence: String,
+    pub duree: String,
+}
+
+impl SyncLicenceEncryptedRequest {
+    pub fn decrypt(&self, key: &[u8]) -> Result<SyncLicenceRequest, Box<dyn std::error::Error>> {
+        let (licence_key, _) = SmartEncryption::decrypt_smart(&self.licence_key, key)?;
+        let licence_key = String::from_utf8(licence_key)?;
+        
+        let (statut, _) = SmartEncryption::decrypt_smart(&self.statut, key)?;
+        let statut = String::from_utf8(statut)?;
+        
+        let date_expiration = if let Some(ref d) = self.date_expiration {
+            let (dec, _) = SmartEncryption::decrypt_smart(d, key)?;
+            Some(String::from_utf8(dec)?)
+        } else { None };
+        
+        let id_etablissement = if let Some(ref d) = self.id_etablissement {
+            let (dec, _) = SmartEncryption::decrypt_smart(d, key)?;
+            Some(String::from_utf8(dec)?)
+        } else { None };
+        
+        let (type_licence, _) = SmartEncryption::decrypt_smart(&self.type_licence, key)?;
+        let type_licence = String::from_utf8(type_licence)?;
+        
+        let (duree, _) = SmartEncryption::decrypt_smart(&self.duree, key)?;
+        let duree = String::from_utf8(duree)?;
+        
+        Ok(SyncLicenceRequest {
+            licence_key,
+            statut,
+            date_expiration,
+            id_etablissement,
+            type_licence,
+            duree,
+        })
+    }
+}
+
+// ================================================================
+// REQUÊTE POUR LA VALIDATION DE CHALLENGE
 // ================================================================
 
 #[derive(Debug, Deserialize)]
@@ -57,7 +119,6 @@ pub struct LicenceStatusResponse {
     pub plan: Option<String>,
     pub duree: Option<String>,
     pub activations_utilisees: Option<i32>,
-    pub activations_max: Option<i32>,
 }
 
 // ================================================================
@@ -68,6 +129,7 @@ pub struct LicenceStatusResponse {
 pub async fn get_statut(
     path: web::Path<String>,
     pool: web::Data<PgPool>,
+    _key_manager: web::Data<CryptoKeyManager>,
 ) -> impl Responder {
     let licence_key = path.into_inner();
     
@@ -82,7 +144,6 @@ pub async fn get_statut(
             l.statut,
             l.date_expiration,
             l.duree,
-            l.activations_max,
             l.activations_utilisees,
             l.type_licence,
             COALESCE(c.grace_period_days, 7) as grace_period
@@ -99,6 +160,7 @@ pub async fn get_statut(
         Ok(Some(row)) => {
             let statut: String = row.get("statut");
             let date_expiration: chrono::DateTime<chrono::Utc> = row.get("date_expiration");
+            let type_licence: Option<String> = row.get("type_licence");
             
             let now = Utc::now();
             let jours_restants = (date_expiration - now).num_days();
@@ -109,6 +171,8 @@ pub async fn get_statut(
             } else {
                 &statut
             };
+            
+            let plan = type_licence.clone().unwrap_or_else(|| "EDUCATION".to_string());
             
             HttpResponse::Ok().json(json!({
                 "success": true,
@@ -121,10 +185,9 @@ pub async fn get_statut(
                     "est_expire": statut_final == "EXPIRED",
                     "est_en_grace_period": false,
                     "grace_period_restante": None::<i64>,
-                    "plan": row.get::<Option<String>, _>("plan"),
+                    "plan": plan,
                     "duree": row.get::<Option<String>, _>("duree"),
                     "activations_utilisees": row.get::<Option<i32>, _>("activations_utilisees"),
-                    "activations_max": row.get::<Option<i32>, _>("activations_max"),
                     "message": match statut_final {
                         "ACTIVE" => format!("✅ Licence active - {} jours restants", jours_restants),
                         "EXPIRED" => "❌ Licence expirée".to_string(),
@@ -150,17 +213,22 @@ pub async fn get_statut(
     }
 }
 
-/// ✅ Activer une licence (activation d'appareil)
+/// ✅ Activer une licence (activation d'appareil) AVEC SÉCURITÉS + IP RESTRICT + CIDR
 pub async fn activer(
     req: web::Json<ActiverLicenceRequest>,
+    req_http: HttpRequest,
     pool: web::Data<PgPool>,
+    _key_manager: web::Data<CryptoKeyManager>,
 ) -> impl Responder {
     info!("🔑 Activation licence: {}", req.licence_key);
     
-    // 1. Vérifier que la licence existe
+    // 1. Récupérer la licence avec TOUS les champs
     let row = sqlx::query(
         r#"
-        SELECT licence_id, statut, date_expiration, activations_max, activations_utilisees
+        SELECT 
+            licence_id, statut, date_expiration, activations_utilisees,
+            hw_lock, two_fa, secret_2fa, ip_restrict, fingerprint, sec_score,
+            type_licence
         FROM licences
         WHERE licence_key = $1
         "#
@@ -169,14 +237,21 @@ pub async fn activer(
     .fetch_optional(&**pool)
     .await;
 
-    let (licence_id, statut, date_expiration, activations_max, activations_utilisees) = match row {
+    let (licence_id, statut, date_expiration, activations_utilisees,
+         hw_lock, two_fa, secret_2fa, ip_restrict, stored_fingerprint, sec_score, type_licence) = match row {
         Ok(Some(r)) => {
             (
                 r.get::<String, _>("licence_id"),
                 r.get::<String, _>("statut"),
                 r.get::<chrono::DateTime<chrono::Utc>, _>("date_expiration"),
-                r.get::<i32, _>("activations_max"),
                 r.get::<i32, _>("activations_utilisees"),
+                r.get::<i32, _>("hw_lock"),
+                r.get::<i32, _>("two_fa"),
+                r.get::<Option<String>, _>("secret_2fa"),
+                r.get::<i32, _>("ip_restrict"),
+                r.get::<Option<String>, _>("fingerprint"),
+                r.get::<i32, _>("sec_score"),
+                r.get::<Option<String>, _>("type_licence"),
             )
         }
         Ok(None) => {
@@ -210,7 +285,106 @@ pub async fn activer(
         }))
     }
 
-    // 4. Créer l'activation
+    // ================================================================
+    // ✅ 4. VÉRIFICATIONS DE SÉCURITÉ
+    // ================================================================
+
+    // ✅ 4a. HW LOCK - Vérifier le fingerprint
+    if hw_lock == 1 {
+        let device_fingerprint = &req.appareil_info.identifiant_unique;
+        
+        if let Some(ref stored_fp) = stored_fingerprint {
+            if !stored_fp.is_empty() && stored_fp != device_fingerprint {
+                warn!("⛔ HW Lock échec: fingerprint mismatch");
+                return HttpResponse::Forbidden().json(json!({
+                    "success": false,
+                    "error": "HW Lock - Appareil non autorisé"
+                }));
+            }
+        }
+        info!("✅ HW Lock vérifié avec succès");
+    }
+
+    // ✅ 4b. 2FA - Vérification TOTP
+    if two_fa == 1 {
+        let secret = match secret_2fa {
+            Some(s) => s,
+            None => {
+                error!("❌ 2FA activée mais pas de secret configuré");
+                return HttpResponse::InternalServerError().json(json!({
+                    "success": false,
+                    "error": "Erreur de configuration 2FA"
+                }));
+            }
+        };
+
+        let code = match &req.appareil_info.code_totp {
+            Some(c) => c,
+            None => {
+                warn!("⛔ Code TOTP manquant pour la 2FA");
+                return HttpResponse::BadRequest().json(json!({
+                    "success": false,
+                    "error": "Code 2FA requis"
+                }));
+            }
+        };
+
+        match verify_totp(&secret, code) {
+            Ok(true) => {
+                info!("✅ Code TOTP valide");
+            }
+            Ok(false) => {
+                warn!("⛔ Code TOTP invalide");
+                return HttpResponse::Unauthorized().json(json!({
+                    "success": false,
+                    "error": "Code 2FA invalide"
+                }));
+            }
+            Err(e) => {
+                error!("❌ Erreur vérification TOTP: {}", e);
+                return HttpResponse::InternalServerError().json(json!({
+                    "success": false,
+                    "error": "Erreur de vérification 2FA"
+                }));
+            }
+        }
+    }
+
+    // ✅ 4c. IP RESTRICT - Vérifier l'IP du client (AVEC SUPPORT CIDR)
+    if ip_restrict == 1 {
+        let client_ip = req_http
+            .connection_info()
+            .realip_remote_addr()
+            .unwrap_or("0.0.0.0")
+            .to_string();
+        
+        info!("🌐 IP Restrict activée - Vérification IP: {}", client_ip);
+        
+        let allowed_entries: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT ip_address FROM licence_allowed_ips
+            WHERE licence_id = $1
+            "#
+        )
+        .bind(&licence_id)
+        .fetch_all(&**pool)
+        .await
+        .unwrap_or_default();
+        
+        let is_allowed = is_ip_allowed(&client_ip, &allowed_entries);
+        
+        if !is_allowed {
+            warn!("⛔ IP non autorisée: {} pour licence {}", client_ip, req.licence_key);
+            return HttpResponse::Forbidden().json(json!({
+                "success": false,
+                "error": "IP non autorisée - Contactez l'administrateur"
+            }));
+        }
+        
+        info!("✅ IP autorisée: {}", client_ip);
+    }
+
+    // 5. Créer l'activation
     let activation_id = Uuid::new_v4();
     let now = Utc::now();
 
@@ -238,7 +412,7 @@ pub async fn activer(
 
     match result {
         Ok(_) => {
-            // 5. Incrémenter le compteur
+            // 6. Incrémenter le compteur
             let _ = sqlx::query(
                 r#"
                 UPDATE licences
@@ -251,19 +425,44 @@ pub async fn activer(
             .execute(&**pool)
             .await;
 
+            // 7. Si HW Lock activé et pas de fingerprint, stocker le fingerprint
+            if hw_lock == 1 && stored_fingerprint.is_none() {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE licences
+                    SET fingerprint = $1,
+                        updated_at = NOW()
+                    WHERE licence_id = $2
+                    "#
+                )
+                .bind(&req.appareil_info.identifiant_unique)
+                .bind(&licence_id)
+                .execute(&**pool)
+                .await;
+                info!("🔒 HW Lock: fingerprint enregistré");
+            }
+
+            let plan = type_licence.clone().unwrap_or_else(|| "EDUCATION".to_string());
+            let is_trial = plan == "TRIAL" || plan == "Basic";
+            
             info!("✅ Appareil activé: {}", req.appareil_info.nom_appareil);
+            info!("✅ Plan: {}", plan);
 
             HttpResponse::Ok().json(json!({
                 "success": true,
                 "message": "Activation réussie",
                 "activation_id": activation_id.to_string(),
                 "licence_details": {
-                    "plan": "PREMIUM",
+                    "plan": plan,
                     "expires_at": date_expiration.to_rfc3339(),
                     "days_remaining": (date_expiration - Utc::now()).num_days(),
-                    "max_installations": activations_max as u32,
+                    "max_installations": 5,
                     "used_installations": (activations_utilisees + 1) as u32,
-                    "is_trial": false,
+                    "is_trial": is_trial,
+                    "sec_score": sec_score,
+                    "hw_lock": hw_lock == 1,
+                    "two_fa": two_fa == 1,
+                    "ip_restrict": ip_restrict == 1,
                 }
             }))
         }
@@ -278,7 +477,27 @@ pub async fn activer(
 }
 
 // ================================================================
-// ✅ ENDPOINTS POUR LA SYNCHRONISATION
+// FONCTION DE VÉRIFICATION TOTP
+// ================================================================
+
+pub fn verify_totp(secret: &str, code: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    use totp_rs::{TOTP, Algorithm, Secret};
+    
+    let secret_bytes = Secret::Encoded(secret.to_string()).to_bytes()?;
+    
+    let totp = TOTP::new(
+        Algorithm::SHA1,
+        6,
+        1,
+        30,
+        secret_bytes,
+    )?;
+
+    Ok(totp.check_current(code)?)
+}
+
+// ================================================================
+// ENDPOINTS POUR LA SYNCHRONISATION
 // ================================================================
 
 /// ✅ Mettre à jour le statut d'une licence (appelé par Surya)
@@ -288,7 +507,6 @@ pub async fn update_licence_status(
 ) -> impl Responder {
     info!("📝 Mise à jour statut licence: {} -> {}", req.licence_key, req.statut);
     
-    // 1. Vérifier que la licence existe
     let exists = match sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM licences WHERE licence_key = $1)"
     )
@@ -312,11 +530,9 @@ pub async fn update_licence_status(
         }));
     }
 
-    // 2. Mettre à jour le statut
     let now = Utc::now().to_rfc3339();
     
     let result = if let Some(date_expiration) = &req.date_expiration {
-        // ✅ Avec mise à jour de la date d'expiration
         sqlx::query(
             r#"
             UPDATE licences
@@ -336,7 +552,6 @@ pub async fn update_licence_status(
         .execute(&**pool)
         .await
     } else {
-        // ✅ Seulement le statut
         sqlx::query(
             r#"
             UPDATE licences
@@ -357,7 +572,6 @@ pub async fn update_licence_status(
 
     match result {
         Ok(_) => {
-            // ✅ Enregistrer l'événement
             let _ = sqlx::query(
                 r#"
                 INSERT INTO evenements_licence (
@@ -394,31 +608,34 @@ pub async fn update_licence_status(
     }
 }
 
-/// ✅ Synchroniser une licence complète (Surya → Stardust)
+/// ✅ Synchroniser une licence complète (Surya → Stardust) - CHIFFRÉ
 pub async fn sync_licence(
-    req: web::Json<serde_json::Value>,
+    req: web::Json<SyncLicenceEncryptedRequest>,
     pool: web::Data<PgPool>,
+    key_manager: web::Data<CryptoKeyManager>,
 ) -> impl Responder {
-    info!("📥 Synchronisation licence depuis Surya");
+    info!("📥 Synchronisation licence chiffrée depuis Surya");
     
-    // 1. Extraire les données
-    let licence_key = match req["licence_key"].as_str() {
-        Some(key) => key.to_string(),
-        None => {
+    // ✅ 1. Déchiffrer les données
+    let key = key_manager.get_current_key();
+    let decrypted = match req.decrypt(&key.key) {
+        Ok(d) => d,
+        Err(e) => {
+            error!("❌ Erreur déchiffrement licence: {}", e);
             return HttpResponse::BadRequest().json(json!({
                 "success": false,
-                "error": "licence_key requis"
-            }))
+                "error": format!("Erreur déchiffrement: {}", e)
+            }));
         }
     };
+    
+    let licence_key = decrypted.licence_key;
+    let statut = decrypted.statut;
+    let date_expiration = decrypted.date_expiration;
+    let id_etablissement = decrypted.id_etablissement;
+    let type_licence = decrypted.type_licence;
+    let duree = decrypted.duree;
 
-    let statut = req["statut"].as_str().unwrap_or("ACTIVE").to_string();
-    let date_expiration = req["date_expiration"].as_str().map(|s| s.to_string());
-    let id_etablissement = req["id_etablissement"].as_str().map(|s| s.to_string());
-    let type_licence = req["type_licence"].as_str().unwrap_or("EDUCATION").to_string();
-    let duree = req["duree"].as_str().unwrap_or("MENSUEL").to_string();
-
-    // 2. Vérifier si la licence existe
     let exists = match sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM licences WHERE licence_key = $1)"
     )
@@ -438,7 +655,6 @@ pub async fn sync_licence(
     let now = Utc::now().to_rfc3339();
 
     if exists {
-        // ✅ UPDATE
         let mut query = String::from(
             "UPDATE licences SET statut = $1, updated_at = $2, synced = 1, sync_date = $3"
         );
@@ -480,7 +696,6 @@ pub async fn sync_licence(
             }));
         }
     } else {
-        // ✅ INSERT
         if let Err(e) = sqlx::query(
             r#"
             INSERT INTO licences (
@@ -511,7 +726,7 @@ pub async fn sync_licence(
         }
     }
 
-    info!("✅ Licence synchronisée: {}", licence_key);
+    info!("✅ Licence synchronisée (chiffrée): {}", licence_key);
     
     HttpResponse::Ok().json(json!({
         "success": true,
@@ -521,24 +736,50 @@ pub async fn sync_licence(
 }
 
 // ================================================================
-// ✅ NOUVEAU ENDPOINT : VALIDATION DE CHALLENGE (anti-rejeu centralisé)
+// VALIDATION DE CHALLENGE AVEC TTL (5 minutes) - CORRIGÉ
 // ================================================================
 
-/// ✅ Valide un challenge (appelé par Surya pour vérifier si un challenge est déjà utilisé)
+/// ✅ Valide un challenge avec TTL (5 minutes) + source
 pub async fn validate_challenge(
     req: web::Json<ValidateChallengeRequest>,
     pool: web::Data<PgPool>,
 ) -> impl Responder {
     info!("🔍 Validation challenge: {}", req.challenge);
     
-    // 1. Vérifier si le challenge existe déjà dans la base centralisée
-    let exists = match sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM used_challenges WHERE challenge = $1)"
+    // 1. Vérifier si le challenge existe déjà
+    let row = sqlx::query(
+        r#"
+        SELECT expires_at FROM used_challenges WHERE challenge = $1
+        "#
     )
     .bind(&req.challenge)
-    .fetch_one(&**pool)
-    .await {
-        Ok(exists) => exists,
+    .fetch_optional(&**pool)
+    .await;
+    
+    match row {
+        Ok(Some(row)) => {
+            let expires_at: chrono::DateTime<chrono::Utc> = row.get("expires_at");
+            
+            if expires_at > Utc::now() {
+                let remaining = (expires_at - Utc::now()).num_seconds();
+                warn!("⛔ Challenge déjà utilisé (expire dans {}s)", remaining);
+                return HttpResponse::BadRequest().json(json!({
+                    "valid": false,
+                    "message": format!("Challenge déjà utilisé (expire dans {}s)", remaining)
+                }));
+            }
+            
+            info!("🔄 Challenge expiré, suppression: {}", req.challenge);
+            let _ = sqlx::query(
+                "DELETE FROM used_challenges WHERE challenge = $1"
+            )
+            .bind(&req.challenge)
+            .execute(&**pool)
+            .await;
+        }
+        Ok(None) => {
+            info!("✅ Challenge n'existe pas, validation possible");
+        }
         Err(e) => {
             error!("❌ Erreur vérification challenge: {}", e);
             return HttpResponse::InternalServerError().json(json!({
@@ -546,33 +787,56 @@ pub async fn validate_challenge(
                 "error": format!("Erreur: {}", e)
             }));
         }
-    };
-    
-    if exists {
-        warn!("⛔ Challenge déjà utilisé: {}", req.challenge);
-        return HttpResponse::BadRequest().json(json!({
-            "valid": false,
-            "message": "Challenge déjà utilisé"
-        }));
     }
     
-    // 2. Marquer le challenge comme utilisé dans la base centralisée
+    // ✅ 2. Récupérer le licence_id (UUID) à partir de la licence_key (TEXT)
+    let licence_id: Option<String> = match sqlx::query_scalar(
+        "SELECT licence_id FROM licences WHERE licence_key = $1"
+    )
+    .bind(&req.licence_key)
+    .fetch_optional(&**pool)
+    .await {
+        Ok(Some(id)) => {
+            info!("✅ Licence trouvée: {} -> {}", req.licence_key, id);
+            Some(id)
+        }
+        Ok(None) => {
+            error!("❌ Licence non trouvée: {}", req.licence_key);
+            return HttpResponse::NotFound().json(json!({
+                "valid": false,
+                "error": format!("Licence non trouvée: {}", req.licence_key)
+            }));
+        }
+        Err(e) => {
+            error!("❌ Erreur recherche licence: {}", e);
+            return HttpResponse::InternalServerError().json(json!({
+                "valid": false,
+                "error": format!("Erreur: {}", e)
+            }));
+        }
+    };
+
+    let expires_at = Utc::now() + Duration::minutes(5);
+    
+    // ✅ 3. Insérer avec le licence_id (UUID) et non la licence_key (TEXT)
     match sqlx::query(
         r#"
-        INSERT INTO used_challenges (challenge, licence_id, device_id, source)
-        VALUES ($1, $2, $3, 'surya')
+        INSERT INTO used_challenges (challenge, licence_id, device_id, expires_at, source)
+        VALUES ($1, $2, $3, $4, 'surya')
         "#
     )
     .bind(&req.challenge)
-    .bind(&req.licence_key)
+    .bind(&licence_id)  // ← UUID (licence_id), pas TEXT (licence_key)
     .bind(&req.device_id)
+    .bind(expires_at)
     .execute(&**pool)
     .await {
         Ok(_) => {
-            info!("✅ Challenge validé et marqué utilisé: {}", req.challenge);
+            info!("✅ Challenge validé et marqué utilisé (expire dans 5 min): {}", req.challenge);
             HttpResponse::Ok().json(json!({
                 "valid": true,
-                "message": "Challenge validé avec succès"
+                "message": "Challenge validé avec succès",
+                "expires_at": expires_at.to_rfc3339()
             }))
         }
         Err(e) => {

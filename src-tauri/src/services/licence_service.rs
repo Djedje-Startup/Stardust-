@@ -1,36 +1,70 @@
-// src/services/licence_service.rs
+// src/services/licence_service.rs - AVEC CHIFFREMENT (CORRIGÉ - champs numériques en clair + EXPORT EN CLAIR)
+
 use sqlx::SqlitePool;
 use sqlx::Row;
-use chrono::Utc;
+use chrono::{Utc, Duration};
 use uuid::Uuid;
+use rand::Rng;
+use serde_json::json;
 use crate::crypto::LicenseSigner;
+use crate::crypto::CryptoKeyManager;
 use crate::models::licence::*;
+use crate::models::etablissement::EtablissementInfo;
 use crate::utils::error::AppError;
-use log::{info, error};
+use log::{info, error, warn};
+
+// ✅ Importer verify_totp depuis api::licence
+use crate::api::licence::verify_totp;
 
 pub struct LicenceService {
     pool: SqlitePool,
     crypto: LicenseSigner,
+    key_manager: CryptoKeyManager,
 }
 
 impl LicenceService {
-    pub fn new(pool: SqlitePool) -> Self {
+    pub fn new(pool: SqlitePool, key_manager: CryptoKeyManager) -> Self {
         Self {
             pool,
             crypto: LicenseSigner::new(),
+            key_manager,
+        }
+    }
+
+    pub fn new_without_key_manager(pool: SqlitePool) -> Self {
+        let master_password = std::env::var("MASTER_PASSWORD")
+            .unwrap_or_else(|_| {
+                #[cfg(debug_assertions)]
+                {
+                    "dev_master_password".to_string()
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    panic!("MASTER_PASSWORD must be set in .env");
+                }
+            });
+        let key_manager = CryptoKeyManager::new(&master_password);
+        Self {
+            pool,
+            crypto: LicenseSigner::new(),
+            key_manager,
         }
     }
 
     // ================================================================
-    // EXPORT - Générer le fichier .licpkg (avec challenge unique)
+    // EXPORT - AVEC CHIFFREMENT (CORRIGÉ - clé en clair)
     // ================================================================
 
     pub async fn export_licence_key(&self, licence_id: i64) -> Result<LicenceFile, AppError> {
         let row = sqlx::query(
             r#"
             SELECT 
-                key_text, school_name, plan, expires_at, max_uses, id_etablissement,
-                synced, sync_date
+                id, key_text, school_name, plan, status,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
+                fingerprint, activation_method, revocations,
+                key_hash, note, created_by, id_etablissement,
+                synced, sync_date, auto_revoke
             FROM activation_keys 
             WHERE id = ?
             "#
@@ -39,14 +73,37 @@ impl LicenceService {
         .fetch_one(&self.pool)
         .await?;
 
-        let key_text: String = row.get("key_text");
-        let school_name: String = row.get("school_name");
-        let plan: String = row.get("plan");
-        let expires_at_str: String = row.get("expires_at");
-        let max_uses: i64 = row.get("max_uses");
-        let id_etablissement: Option<String> = row.get("id_etablissement");
+        let encrypted = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+        };
 
-        let expires_at = chrono::DateTime::parse_from_rfc3339(&expires_at_str)
+        let key = self.key_manager.get_current_key();
+        let activation_key = encrypted.decrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+
+        let expires_at = chrono::DateTime::parse_from_rfc3339(&activation_key.expires_at)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
 
@@ -54,8 +111,11 @@ impl LicenceService {
 
         info!("🔑 Challenge generated for licence {}: {}", licence_id, challenge);
 
+        // ✅ Utiliser la clé EN CLAIR pour la signature
+        let licence_key_plain = activation_key.key_text.clone();
+        
         let signature = self.crypto.sign_licence_data(
-            &key_text,
+            &licence_key_plain,  // ✅ EN CLAIR
             &format!("key_{}", licence_id),
             &expires_at,
             &challenge,
@@ -63,19 +123,20 @@ impl LicenceService {
 
         let public_key = self.crypto.get_public_key_base64()?;
 
+        // ✅ Le fichier de licence contient la clé EN CLAIR
         let licence_file = LicenceFile {
             licence_id: format!("key_{}", licence_id),
-            licence_key: key_text.clone(),
-            school_id: school_name.clone(),
-            plan: plan.clone(),
+            licence_key: licence_key_plain,  // ✅ EN CLAIR
+            school_id: activation_key.school_name.clone(),
+            plan: activation_key.plan.clone(),
             issued_at: Utc::now(),
             expires_at,
             max_version: env!("CARGO_PKG_VERSION").to_string(),
-            install_limit: max_uses as u32,
+            install_limit: 0,
             signature,
             public_key,
             challenge: challenge.clone(),
-            id_etablissement,
+            id_etablissement: activation_key.id_etablissement,
             etablissement: None,
         };
 
@@ -84,7 +145,7 @@ impl LicenceService {
     }
 
     // ================================================================
-    // ✅ EXPORT AVEC ÉTABLISSEMENT - NOUVEAU
+    // EXPORT AVEC ÉTABLISSEMENT (CORRIGÉ - clé en clair)
     // ================================================================
 
     pub async fn export_licence_key_with_etablissement(
@@ -95,8 +156,12 @@ impl LicenceService {
         let row = sqlx::query(
             r#"
             SELECT 
-                key_text, school_name, plan, expires_at, max_uses, id_etablissement,
-                synced, sync_date
+                id, key_text, school_name, plan, status,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
+                fingerprint, activation_method, revocations,
+                key_hash, note, created_by, id_etablissement,
+                synced, sync_date, auto_revoke
             FROM activation_keys 
             WHERE id = ?
             "#
@@ -105,14 +170,37 @@ impl LicenceService {
         .fetch_one(&self.pool)
         .await?;
 
-        let key_text: String = row.get("key_text");
-        let school_name: String = row.get("school_name");
-        let plan: String = row.get("plan");
-        let expires_at_str: String = row.get("expires_at");
-        let max_uses: i64 = row.get("max_uses");
-        let id_etablissement: Option<String> = row.get("id_etablissement");
+        let encrypted = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+        };
 
-        let expires_at = chrono::DateTime::parse_from_rfc3339(&expires_at_str)
+        let key = self.key_manager.get_current_key();
+        let activation_key = encrypted.decrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+
+        let expires_at = chrono::DateTime::parse_from_rfc3339(&activation_key.expires_at)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
 
@@ -120,8 +208,11 @@ impl LicenceService {
 
         info!("🔑 Challenge generated for licence {} with établissement: {}", licence_id, etablissement.nom);
 
+        // ✅ Utiliser la clé EN CLAIR pour la signature
+        let licence_key_plain = activation_key.key_text.clone();
+        
         let signature = self.crypto.sign_licence_data(
-            &key_text,
+            &licence_key_plain,  // ✅ EN CLAIR
             &format!("key_{}", licence_id),
             &expires_at,
             &challenge,
@@ -129,15 +220,16 @@ impl LicenceService {
 
         let public_key = self.crypto.get_public_key_base64()?;
 
+        // ✅ Le fichier de licence contient la clé EN CLAIR
         let licence_file = LicenceFile {
             licence_id: format!("key_{}", licence_id),
-            licence_key: key_text.clone(),
-            school_id: school_name.clone(),
-            plan: plan.clone(),
+            licence_key: licence_key_plain,  // ✅ EN CLAIR
+            school_id: activation_key.school_name.clone(),
+            plan: activation_key.plan.clone(),
             issued_at: Utc::now(),
             expires_at,
             max_version: env!("CARGO_PKG_VERSION").to_string(),
-            install_limit: max_uses as u32,
+            install_limit: 0,
             signature,
             public_key,
             challenge: challenge.clone(),
@@ -150,7 +242,7 @@ impl LicenceService {
     }
 
     // ================================================================
-    // ACTIVATION - Vérifier et activer une licence depuis un fichier
+    // ACTIVATION - AVEC CHIFFREMENT
     // ================================================================
 
     pub async fn activate_from_file(
@@ -206,21 +298,67 @@ impl LicenceService {
         if let Some(existing_key) = existing {
             info!("🔍 Licence existante trouvée: id={}", existing_key.id);
             
-            if existing_key.uses >= existing_key.max_uses {
-                info!("⚠️ Nombre max d'utilisations atteint: {}/{}", 
-                    existing_key.uses, existing_key.max_uses);
-                return Ok(ActivationResponse {
-                    success: false,
-                    activation_id: None,
-                    message: format!("Nombre maximum d'utilisations atteint ({})", existing_key.max_uses),
-                    licence_details: None,
-                });
+            // ✅ HW LOCK
+            if existing_key.hw_lock == 1 {
+                let stored_fingerprint = existing_key.fingerprint.clone().unwrap_or_default();
+                let device_fingerprint = &appareil_info.identifiant_unique;
+                
+                if !stored_fingerprint.is_empty() && stored_fingerprint != *device_fingerprint {
+                    warn!("⛔ HW Lock échec: fingerprint mismatch");
+                    return Ok(ActivationResponse {
+                        success: false,
+                        activation_id: None,
+                        message: "HW Lock - Appareil non autorisé".to_string(),
+                        licence_details: None,
+                    });
+                }
+                info!("✅ HW Lock vérifié avec succès");
+            }
+
+            // ✅ 2FA (TOTP)
+            if existing_key.two_fa == 1 {
+                if let Some(secret) = &existing_key.secret_2fa {
+                    if let Some(code) = &appareil_info.code_totp {
+                        match verify_totp(secret, code) {
+                            Ok(true) => info!("✅ Code TOTP valide"),
+                            Ok(false) => {
+                                warn!("⛔ Code TOTP invalide");
+                                return Ok(ActivationResponse {
+                                    success: false,
+                                    activation_id: None,
+                                    message: "Code 2FA invalide".to_string(),
+                                    licence_details: None,
+                                });
+                            }
+                            Err(e) => {
+                                error!("❌ Erreur vérification TOTP: {}", e);
+                                return Ok(ActivationResponse {
+                                    success: false,
+                                    activation_id: None,
+                                    message: "Erreur de vérification 2FA".to_string(),
+                                    licence_details: None,
+                                });
+                            }
+                        }
+                    } else {
+                        warn!("⛔ Code TOTP manquant");
+                        return Ok(ActivationResponse {
+                            success: false,
+                            activation_id: None,
+                            message: "Code 2FA requis".to_string(),
+                            licence_details: None,
+                        });
+                    }
+                } else {
+                    error!("❌ 2FA activée mais pas de secret configuré");
+                }
             }
 
             let now = Utc::now().to_rfc3339();
             let device_id = appareil_info.identifiant_unique.clone();
             let key_id = existing_key.id;
 
+            // ✅ Mettre à jour en clair dans la base
             sqlx::query(
                 r#"
                 UPDATE activation_keys 
@@ -248,7 +386,6 @@ impl LicenceService {
                 .unwrap_or(now_dt);
 
             let plan = existing_key.plan.clone();
-            let max_uses = existing_key.max_uses;
             let uses = existing_key.uses;
 
             info!("✅ Activation réussie pour: {}", licence_file.licence_key);
@@ -261,13 +398,14 @@ impl LicenceService {
                     plan: plan.clone(),
                     expires_at: expiry,
                     days_remaining: (expiry - now_dt).num_days(),
-                    max_installations: max_uses as u32,
+                    max_installations: 0,
                     used_installations: (uses + 1) as u32,
-                    is_trial: plan == "Basic",
+                    is_trial: false,
                 }),
             });
         }
 
+        // Nouvelle licence
         info!("🆕 Nouvelle licence - première activation");
         let now = Utc::now().to_rfc3339();
         let key_hash = ActivationKey::generate_key_hash(&licence_file.licence_key);
@@ -276,7 +414,6 @@ impl LicenceService {
         let school_id = licence_file.school_id.clone();
         let plan = licence_file.plan.clone();
         let expires_at_str = licence_file.expires_at.to_rfc3339();
-        let install_limit = licence_file.install_limit as i64;
         let device_id = appareil_info.identifiant_unique.clone();
         let note = format!("Importée depuis fichier .licpkg - Appareil: {}", appareil_info.nom_appareil);
         
@@ -287,36 +424,77 @@ impl LicenceService {
                 .unwrap_or_else(|| Uuid::new_v4().to_string())
         };
 
+        let hw_lock = 0;
+        let two_fa = 0;
+        let ip_restrict = 0;
+        let sec_score = self.calculate_sec_score(false, false, false);
+
+        // ✅ Créer la clé d'activation en clair (sans max_uses)
+        let activation_key_plain = ActivationKey {
+            id: 0,
+            key_text: licence_key.clone(),
+            school_name: school_id.clone(),
+            plan: plan.clone(),
+            status: "active".to_string(),
+            created_at: now.clone(),
+            expires_at: expires_at_str.clone(),
+            uses: 1,
+            hw_lock,
+            two_fa,
+            secret_2fa: None,
+            ip_restrict,
+            sec_score,
+            fingerprint: Some(device_id.clone()),
+            activation_method: "file".to_string(),
+            revocations: 0,
+            key_hash: key_hash.clone(),
+            note: Some(note),
+            created_by: Some("system".to_string()),
+            id_etablissement: Some(id_etablissement.clone()),
+            synced: 1,
+            sync_date: Some(now.clone()),
+            auto_revoke: 0,
+        };
+
+        // ✅ Chiffrer avant insertion
+        let key = self.key_manager.get_current_key();
+        let encrypted_key = activation_key_plain.encrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur chiffrement clé: {}", e)))?;
+
         let row = sqlx::query(
             r#"
             INSERT INTO activation_keys (
                 key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
+                created_at, expires_at, uses,
                 hw_lock, two_fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
-            ) VALUES (?, ?, ?, 'active', ?, ?, 1, ?, 0, 0, 0, 70, ?, 'file', 0, ?, ?, 'system', ?, ?, ?)
+                synced, sync_date, auto_revoke
+            ) VALUES (?, ?, ?, 'active', ?, ?, 1, ?, ?, ?, ?, ?, 'file', 0, ?, ?, 'system', ?, 1, ?, ?)
             RETURNING id, key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
+                created_at, expires_at, uses,
                 hw_lock, two_fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
+                synced, sync_date, auto_revoke
             "#
         )
-        .bind(&licence_key)
-        .bind(&school_id)
-        .bind(&plan)
-        .bind(&now)
-        .bind(&expires_at_str)
-        .bind(install_limit)
-        .bind(&device_id)
-        .bind(&key_hash)
-        .bind(&note)
-        .bind(&id_etablissement)
-        .bind(1)  // synced
-        .bind(&now)  // sync_date
+        .bind(&encrypted_key.key_text)
+        .bind(&encrypted_key.school_name)
+        .bind(&encrypted_key.plan)
+        .bind(&encrypted_key.created_at)
+        .bind(&encrypted_key.expires_at)
+        .bind(encrypted_key.hw_lock)
+        .bind(encrypted_key.two_fa)
+        .bind(encrypted_key.ip_restrict)
+        .bind(encrypted_key.sec_score)
+        .bind(&encrypted_key.fingerprint)
+        .bind(&encrypted_key.key_hash)
+        .bind(&encrypted_key.note)
+        .bind(&encrypted_key.id_etablissement)
+        .bind(encrypted_key.synced)
+        .bind(&encrypted_key.sync_date)
+        .bind(encrypted_key.auto_revoke)
         .fetch_one(&self.pool)
         .await?;
 
@@ -331,11 +509,6 @@ impl LicenceService {
         let id: i64 = row.get("id");
         let result_plan: String = row.get("plan");
         let result_uses: i64 = row.get("uses");
-        let result_max_uses: i64 = row.get("max_uses");
-        let created_at: String = row.get("created_at");
-        let expires_at: String = row.get("expires_at");
-        let result_synced: i64 = row.get("synced");
-        let result_sync_date: Option<String> = row.get("sync_date");
 
         info!("✅ Activation réussie pour la nouvelle licence: {}", licence_file.licence_key);
 
@@ -347,15 +520,15 @@ impl LicenceService {
                 plan: result_plan.clone(),
                 expires_at: expiry,
                 days_remaining: (expiry - Utc::now()).num_days(),
-                max_installations: result_max_uses as u32,
+                max_installations: 0,
                 used_installations: result_uses as u32,
-                is_trial: result_plan == "Basic",
+                is_trial: false,
             }),
         })
     }
 
     // ================================================================
-    // CHALLENGE - Vérification et marquage
+    // CHALLENGE
     // ================================================================
 
     async fn is_challenge_used(&self, challenge: &str) -> Result<bool, AppError> {
@@ -402,11 +575,11 @@ impl LicenceService {
             r#"
             SELECT 
                 id, key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
-                hw_lock, two_fa, ip_restrict, sec_score,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
+                synced, sync_date, auto_revoke
             FROM activation_keys
             WHERE key_text = ?
             "#
@@ -416,30 +589,36 @@ impl LicenceService {
         .await?;
 
         if let Some(row) = row {
-            Ok(Some(ActivationKey {
-                id: row.get("id"),
-                key_text: row.get("key_text"),
-                school_name: row.get("school_name"),
-                plan: row.get("plan"),
-                status: row.get("status"),
-                created_at: row.get("created_at"),
-                expires_at: row.get("expires_at"),
-                uses: row.get("uses"),
-                max_uses: row.get("max_uses"),
-                hw_lock: row.get("hw_lock"),
-                two_fa: row.get("two_fa"),
-                ip_restrict: row.get("ip_restrict"),
-                sec_score: row.get("sec_score"),
-                fingerprint: row.get("fingerprint"),
-                activation_method: row.get("activation_method"),
-                revocations: row.get("revocations"),
-                key_hash: row.get("key_hash"),
-                note: row.get("note"),
-                created_by: row.get("created_by"),
-                id_etablissement: row.get("id_etablissement"),
-                synced: row.get("synced"),
-                sync_date: row.get("sync_date"),
-            }))
+            let encrypted = ActivationKeyEncrypted {
+                id: row.get::<i64, _>("id"),
+                key_text: row.get::<Vec<u8>, _>("key_text"),
+                school_name: row.get::<Vec<u8>, _>("school_name"),
+                plan: row.get::<Vec<u8>, _>("plan"),
+                status: row.get::<Vec<u8>, _>("status"),
+                created_at: row.get::<Vec<u8>, _>("created_at"),
+                expires_at: row.get::<Vec<u8>, _>("expires_at"),
+                uses: row.get::<i64, _>("uses"),
+                hw_lock: row.get::<i64, _>("hw_lock"),
+                two_fa: row.get::<i64, _>("two_fa"),
+                secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+                ip_restrict: row.get::<i64, _>("ip_restrict"),
+                sec_score: row.get::<i64, _>("sec_score"),
+                fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+                activation_method: row.get::<Vec<u8>, _>("activation_method"),
+                revocations: row.get::<i64, _>("revocations"),
+                key_hash: row.get::<Vec<u8>, _>("key_hash"),
+                note: row.get::<Option<Vec<u8>>, _>("note"),
+                created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+                id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+                synced: row.get::<i64, _>("synced"),
+                sync_date: row.get::<Option<String>, _>("sync_date"),
+                auto_revoke: row.get::<i64, _>("auto_revoke"),
+            };
+
+            let key = self.key_manager.get_current_key();
+            let activation_key = encrypted.decrypt(&key.key)
+                .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+            Ok(Some(activation_key))
         } else {
             Ok(None)
         }
@@ -449,41 +628,80 @@ impl LicenceService {
     // STATISTIQUES
     // ================================================================
 
-    pub async fn get_stats(&self) -> Result<LicenceStats, AppError> {
-        let row = sqlx::query(
+    pub async fn get_licence_stats(&self) -> Result<LicenceStats, AppError> {
+        let rows = sqlx::query(
             r#"
             SELECT 
-                COUNT(*) as total,
-                SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active,
-                SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) as expired,
-                SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END) as suspended,
-                SUM(CASE WHEN status = 'revoked' THEN 1 ELSE 0 END) as revoked,
-                AVG(sec_score) as avg_sec_score
+                id, status, uses, hw_lock, two_fa, ip_restrict,
+                sec_score, revocations, synced, auto_revoke
             FROM activation_keys
             "#
         )
-        .fetch_one(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
-        let total: i64 = row.get("total");
-        let active: Option<i64> = row.get("active");
-        let expired: Option<i64> = row.get("expired");
-        let suspended: Option<i64> = row.get("suspended");
-        let revoked: Option<i64> = row.get("revoked");
-        let avg_sec_score: Option<f64> = row.get("avg_sec_score");
+        let key = self.key_manager.get_current_key();
+        let mut total = 0;
+        let mut active = 0;
+        let mut expired = 0;
+        let mut suspended = 0;
+        let mut revoked = 0;
+        let mut total_sec_score = 0.0;
+
+        for row in rows {
+            let encrypted = ActivationKeyEncrypted {
+                id: row.get::<i64, _>("id"),
+                key_text: Vec::new(),
+                school_name: Vec::new(),
+                plan: Vec::new(),
+                status: row.get::<Vec<u8>, _>("status"),
+                created_at: Vec::new(),
+                expires_at: Vec::new(),
+                uses: row.get::<i64, _>("uses"),
+                hw_lock: row.get::<i64, _>("hw_lock"),
+                two_fa: row.get::<i64, _>("two_fa"),
+                secret_2fa: None,
+                ip_restrict: row.get::<i64, _>("ip_restrict"),
+                sec_score: row.get::<i64, _>("sec_score"),
+                fingerprint: None,
+                activation_method: Vec::new(),
+                revocations: row.get::<i64, _>("revocations"),
+                key_hash: Vec::new(),
+                note: None,
+                created_by: None,
+                id_etablissement: None,
+                synced: row.get::<i64, _>("synced"),
+                sync_date: None,
+                auto_revoke: row.get::<i64, _>("auto_revoke"),
+            };
+
+            let decrypted = encrypted.decrypt(&key.key)
+                .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+            
+            total += 1;
+            total_sec_score += decrypted.sec_score as f64;
+            
+            match decrypted.status.as_str() {
+                "active" => active += 1,
+                "expired" => expired += 1,
+                "suspended" => suspended += 1,
+                "revoked" => revoked += 1,
+                _ => {}
+            }
+        }
 
         Ok(LicenceStats {
             total,
-            active: active.unwrap_or(0),
-            expired: expired.unwrap_or(0),
-            suspended: suspended.unwrap_or(0),
-            revoked: revoked.unwrap_or(0),
-            avg_sec_score: avg_sec_score.unwrap_or(0.0),
+            active,
+            expired,
+            suspended,
+            revoked,
+            avg_sec_score: if total > 0 { total_sec_score / total as f64 } else { 0.0 },
         })
     }
 
     // ================================================================
-    // CRUD - Public (pour l'API)
+    // CRUD - AVEC CHIFFREMENT
     // ================================================================
 
     pub async fn get_all_licences(&self) -> Result<Vec<ActivationKey>, AppError> {
@@ -491,11 +709,11 @@ impl LicenceService {
             r#"
             SELECT 
                 id, key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
-                hw_lock, two_fa, ip_restrict, sec_score,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
+                synced, sync_date, auto_revoke
             FROM activation_keys
             ORDER BY created_at DESC
             "#
@@ -503,32 +721,39 @@ impl LicenceService {
         .fetch_all(&self.pool)
         .await?;
 
+        let key = self.key_manager.get_current_key();
         let mut keys = Vec::new();
+
         for row in rows {
-            keys.push(ActivationKey {
-                id: row.get("id"),
-                key_text: row.get("key_text"),
-                school_name: row.get("school_name"),
-                plan: row.get("plan"),
-                status: row.get("status"),
-                created_at: row.get("created_at"),
-                expires_at: row.get("expires_at"),
-                uses: row.get("uses"),
-                max_uses: row.get("max_uses"),
-                hw_lock: row.get("hw_lock"),
-                two_fa: row.get("two_fa"),
-                ip_restrict: row.get("ip_restrict"),
-                sec_score: row.get("sec_score"),
-                fingerprint: row.get("fingerprint"),
-                activation_method: row.get("activation_method"),
-                revocations: row.get("revocations"),
-                key_hash: row.get("key_hash"),
-                note: row.get("note"),
-                created_by: row.get("created_by"),
-                id_etablissement: row.get("id_etablissement"),
-                synced: row.get("synced"),
-                sync_date: row.get("sync_date"),
-            });
+            let encrypted = ActivationKeyEncrypted {
+                id: row.get::<i64, _>("id"),
+                key_text: row.get::<Vec<u8>, _>("key_text"),
+                school_name: row.get::<Vec<u8>, _>("school_name"),
+                plan: row.get::<Vec<u8>, _>("plan"),
+                status: row.get::<Vec<u8>, _>("status"),
+                created_at: row.get::<Vec<u8>, _>("created_at"),
+                expires_at: row.get::<Vec<u8>, _>("expires_at"),
+                uses: row.get::<i64, _>("uses"),
+                hw_lock: row.get::<i64, _>("hw_lock"),
+                two_fa: row.get::<i64, _>("two_fa"),
+                secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+                ip_restrict: row.get::<i64, _>("ip_restrict"),
+                sec_score: row.get::<i64, _>("sec_score"),
+                fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+                activation_method: row.get::<Vec<u8>, _>("activation_method"),
+                revocations: row.get::<i64, _>("revocations"),
+                key_hash: row.get::<Vec<u8>, _>("key_hash"),
+                note: row.get::<Option<Vec<u8>>, _>("note"),
+                created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+                id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+                synced: row.get::<i64, _>("synced"),
+                sync_date: row.get::<Option<String>, _>("sync_date"),
+                auto_revoke: row.get::<i64, _>("auto_revoke"),
+            };
+
+            let activation_key = encrypted.decrypt(&key.key)
+                .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+            keys.push(activation_key);
         }
 
         Ok(keys)
@@ -539,11 +764,11 @@ impl LicenceService {
             r#"
             SELECT 
                 id, key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
-                hw_lock, two_fa, ip_restrict, sec_score,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
+                synced, sync_date, auto_revoke
             FROM activation_keys
             WHERE id = ?
             "#
@@ -553,123 +778,289 @@ impl LicenceService {
         .await?;
 
         if let Some(row) = row {
-            Ok(Some(ActivationKey {
-                id: row.get("id"),
-                key_text: row.get("key_text"),
-                school_name: row.get("school_name"),
-                plan: row.get("plan"),
-                status: row.get("status"),
-                created_at: row.get("created_at"),
-                expires_at: row.get("expires_at"),
-                uses: row.get("uses"),
-                max_uses: row.get("max_uses"),
-                hw_lock: row.get("hw_lock"),
-                two_fa: row.get("two_fa"),
-                ip_restrict: row.get("ip_restrict"),
-                sec_score: row.get("sec_score"),
-                fingerprint: row.get("fingerprint"),
-                activation_method: row.get("activation_method"),
-                revocations: row.get("revocations"),
-                key_hash: row.get("key_hash"),
-                note: row.get("note"),
-                created_by: row.get("created_by"),
-                id_etablissement: row.get("id_etablissement"),
-                synced: row.get("synced"),
-                sync_date: row.get("sync_date"),
-            }))
+            let encrypted = ActivationKeyEncrypted {
+                id: row.get::<i64, _>("id"),
+                key_text: row.get::<Vec<u8>, _>("key_text"),
+                school_name: row.get::<Vec<u8>, _>("school_name"),
+                plan: row.get::<Vec<u8>, _>("plan"),
+                status: row.get::<Vec<u8>, _>("status"),
+                created_at: row.get::<Vec<u8>, _>("created_at"),
+                expires_at: row.get::<Vec<u8>, _>("expires_at"),
+                uses: row.get::<i64, _>("uses"),
+                hw_lock: row.get::<i64, _>("hw_lock"),
+                two_fa: row.get::<i64, _>("two_fa"),
+                secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+                ip_restrict: row.get::<i64, _>("ip_restrict"),
+                sec_score: row.get::<i64, _>("sec_score"),
+                fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+                activation_method: row.get::<Vec<u8>, _>("activation_method"),
+                revocations: row.get::<i64, _>("revocations"),
+                key_hash: row.get::<Vec<u8>, _>("key_hash"),
+                note: row.get::<Option<Vec<u8>>, _>("note"),
+                created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+                id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+                synced: row.get::<i64, _>("synced"),
+                sync_date: row.get::<Option<String>, _>("sync_date"),
+                auto_revoke: row.get::<i64, _>("auto_revoke"),
+            };
+
+            let key = self.key_manager.get_current_key();
+            let activation_key = encrypted.decrypt(&key.key)
+                .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+            Ok(Some(activation_key))
         } else {
             Ok(None)
         }
     }
 
     // ================================================================
-    // CREATE - Avec id_etablissement automatique
+    // CREATE - AVEC CHIFFREMENT
     // ================================================================
 
     pub async fn create_licence(&self, data: CreateLicenceRequest) -> Result<ActivationKey, AppError> {
         let key_text = self.generate_key();
         let key_hash = ActivationKey::generate_key_hash(&key_text);
-        let now = Utc::now().to_rfc3339();
-        let sec_score = self.calculate_sec_score(data.hw_lock, data.two_fa, data.ip_restrict);
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
         
+        let offre_row = sqlx::query(
+            r#"
+            SELECT duree, prix, grace_period_jours
+            FROM offres
+            WHERE nom = ? OR code = ?
+            LIMIT 1
+            "#
+        )
+        .bind(&data.plan)
+        .bind(&data.plan)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let (duree, days, prix, grace_period) = if let Some(row) = offre_row {
+            let duree: String = row.get("duree");
+            let prix: i32 = row.get("prix");
+            let grace_period: i32 = row.get::<Option<i32>, _>("grace_period_jours").unwrap_or(7);
+            
+            let days = match duree.as_str() {
+                "MENSUEL" => 30,
+                "TRIMESTRIEL" => 90,
+                "SEMESTRIEL" => 180,
+                "ANNUEL" => 365,
+                "A_VIE" => 36500,
+                _ => 30,
+            };
+            
+            info!("📋 Offre trouvée pour {}: {} ({} jours)", data.plan, duree, days);
+            
+            (duree, days, prix, grace_period)
+        } else {
+            warn!("⚠️ Aucune offre trouvée pour '{}', utilisation des valeurs par défaut", data.plan);
+            let default_duree = match data.plan.to_lowercase().as_str() {
+                "basic" => "MENSUEL",
+                "premium" => "MENSUEL",
+                "gold" => "MENSUEL",
+                _ => "MENSUEL",
+            };
+            (default_duree.to_string(), 30, 10000, 7)
+        };
+
+        let expires_at = now + Duration::days(days);
+        let expires_at_str = expires_at.to_rfc3339();
+
+        info!("📅 Date d'expiration calculée: {} ({} jours)", expires_at_str, days);
+
+        let sec_score = self.calculate_sec_score(data.hw_lock, data.two_fa, data.ip_restrict);
         let id_etablissement = data.id_etablissement
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
         let hw_lock = data.hw_lock as i64;
         let two_fa = data.two_fa as i64;
+        let secret_2fa = if data.two_fa {
+            Some(generate_totp_secret())
+        } else {
+            None
+        };
         let ip_restrict = data.ip_restrict as i64;
         let fingerprint = format!("fp_{:x}", rand::random::<u32>());
 
+        // ✅ Créer la clé en clair (sans max_uses)
+        let activation_key_plain = ActivationKey {
+            id: 0,
+            key_text: key_text.clone(),
+            school_name: data.school_name.clone(),
+            plan: data.plan.clone(),
+            status: "active".to_string(),
+            created_at: now_str.clone(),
+            expires_at: expires_at_str.clone(),
+            uses: 0,
+            hw_lock,
+            two_fa,
+            secret_2fa: secret_2fa.clone(),
+            ip_restrict,
+            sec_score,
+            fingerprint: Some(fingerprint.clone()),
+            activation_method: data.activation_method.clone(),
+            revocations: 0,
+            key_hash: key_hash.clone(),
+            note: data.note.clone(),
+            created_by: Some("admin".to_string()),
+            id_etablissement: Some(id_etablissement.clone()),
+            synced: 0,
+            sync_date: None,
+            auto_revoke: 0,
+        };
+
+        let key = self.key_manager.get_current_key();
+        let encrypted_key = activation_key_plain.encrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur chiffrement: {}", e)))?;
+
+        // ✅ INSERT avec auto_revoke
         let row = sqlx::query(
             r#"
             INSERT INTO activation_keys (
                 key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
-                hw_lock, two_fa, ip_restrict, sec_score,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
-            ) VALUES (?, ?, ?, 'active', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                synced, sync_date, auto_revoke
+            ) VALUES (?, ?, ?, 'active', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id, key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
-                hw_lock, two_fa, ip_restrict, sec_score,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
+                synced, sync_date, auto_revoke
             "#
         )
-        .bind(&key_text)
-        .bind(&data.school_name)
-        .bind(&data.plan)
-        .bind(&now)
-        .bind(&data.expires_at)
-        .bind(&data.max_uses)
-        .bind(hw_lock)
-        .bind(two_fa)
-        .bind(ip_restrict)
-        .bind(sec_score)
-        .bind(&fingerprint)
-        .bind(&data.activation_method)
-        .bind(&key_hash)
-        .bind(&data.note)
-        .bind("admin")
-        .bind(&id_etablissement)
-        .bind(0)  // synced
-        .bind(None::<String>)  // sync_date
+        .bind(&encrypted_key.key_text)
+        .bind(&encrypted_key.school_name)
+        .bind(&encrypted_key.plan)
+        .bind(&encrypted_key.created_at)
+        .bind(&encrypted_key.expires_at)
+        .bind(encrypted_key.hw_lock)
+        .bind(encrypted_key.two_fa)
+        .bind(&encrypted_key.secret_2fa)
+        .bind(encrypted_key.ip_restrict)
+        .bind(encrypted_key.sec_score)
+        .bind(&encrypted_key.fingerprint)
+        .bind(&encrypted_key.activation_method)
+        .bind(&encrypted_key.key_hash)
+        .bind(&encrypted_key.note)
+        .bind(&encrypted_key.created_by)
+        .bind(&encrypted_key.id_etablissement)
+        .bind(encrypted_key.synced)
+        .bind(&encrypted_key.sync_date)
+        .bind(encrypted_key.auto_revoke)
         .fetch_one(&self.pool)
         .await?;
 
-        info!("✅ Licence created: {}", key_text);
+        // ✅ Lire avec auto_revoke
+        let encrypted_result = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+        };
 
-        Ok(ActivationKey {
-            id: row.get("id"),
-            key_text: row.get("key_text"),
-            school_name: row.get("school_name"),
-            plan: row.get("plan"),
-            status: row.get("status"),
-            created_at: row.get("created_at"),
-            expires_at: row.get("expires_at"),
-            uses: row.get("uses"),
-            max_uses: row.get("max_uses"),
-            hw_lock: row.get("hw_lock"),
-            two_fa: row.get("two_fa"),
-            ip_restrict: row.get("ip_restrict"),
-            sec_score: row.get("sec_score"),
-            fingerprint: row.get("fingerprint"),
-            activation_method: row.get("activation_method"),
-            revocations: row.get("revocations"),
-            key_hash: row.get("key_hash"),
-            note: row.get("note"),
-            created_by: row.get("created_by"),
-            id_etablissement: row.get("id_etablissement"),
-            synced: row.get("synced"),
-            sync_date: row.get("sync_date"),
-        })
+        let activation_key = encrypted_result.decrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement résultat: {}", e)))?;
+
+        let key_text_result = activation_key.key_text.clone();
+
+        info!("✅ Activation key created: {}", key_text_result);
+
+        // Créer la licence
+        let licence_uuid = Uuid::new_v4().to_string();
+
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO licences (
+                licence_id, licence_key, id_etablissement,
+                type_licence, statut, date_expiration,
+                activations_max, activations_utilisees, duree,
+                created_at, updated_at, synced
+            ) VALUES (?, ?, ?, 'EDUCATION', 'ACTIVE', ?, 5, 0, ?, ?, ?, 0)
+            "#
+        )
+        .bind(&licence_uuid)
+        .bind(&key_text_result)
+        .bind(&id_etablissement)
+        .bind(&expires_at_str)
+        .bind(&duree)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+
+        info!("✅ Licence created: {}", licence_uuid);
+
+        // Créer l'abonnement
+        let abonnement_id = Uuid::new_v4().to_string();
+
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO abonnements (
+                abonnement_id, id_etablissement, licence_id,
+                plan, duree, montant_original, montant_remise, montant_final,
+                devise, date_debut, date_prochain_paiement, date_fin,
+                statut, renouvellement_auto, metadata, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'XOF', ?, ?, ?, 'ACTIF', 1, ?, ?, ?)
+            "#
+        )
+        .bind(&abonnement_id)
+        .bind(&id_etablissement)
+        .bind(&licence_uuid)
+        .bind(&data.plan)
+        .bind(&duree)
+        .bind(prix)
+        .bind(0)
+        .bind(prix)
+        .bind(&now_str)
+        .bind(&now_str)
+        .bind(&expires_at_str)
+        .bind(json!({
+            "created_from": "licence_creation",
+            "licence_key": key_text_result,
+            "school_name": data.school_name,
+            "offre": data.plan,
+            "duree": duree,
+            "days": days,
+            "prix": prix,
+            "ip_range": data.ip_range,
+        }).to_string())
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+
+        info!("✅ Abonnement créé: {} (expire le {})", abonnement_id, expires_at_str);
+
+        Ok(activation_key)
     }
 
     // ================================================================
-    // UPDATE
+    // UPDATE - AVEC CHIFFREMENT
     // ================================================================
 
     pub async fn update_licence(&self, licence_id: i64, data: UpdateLicenceRequest) -> Result<ActivationKey, AppError> {
@@ -679,17 +1070,57 @@ impl LicenceService {
         let school_name = data.school_name.unwrap_or(current.school_name);
         let plan = data.plan.unwrap_or(current.plan);
         let expires_at = data.expires_at.unwrap_or(current.expires_at);
-        let max_uses = data.max_uses.unwrap_or(current.max_uses);
         let hw_lock = data.hw_lock.unwrap_or(current.hw_lock == 1);
         let two_fa = data.two_fa.unwrap_or(current.two_fa == 1);
         let ip_restrict = data.ip_restrict.unwrap_or(current.ip_restrict == 1);
         let note = data.note.or(current.note);
         let id_etablissement = data.id_etablissement.or(current.id_etablissement);
+        
         let sec_score = self.calculate_sec_score(hw_lock, two_fa, ip_restrict);
+        
+        let secret_2fa = if two_fa != (current.two_fa == 1) {
+            if two_fa {
+                Some(generate_totp_secret())
+            } else {
+                None
+            }
+        } else {
+            current.secret_2fa.clone()
+        };
         
         let hw_lock_i64 = hw_lock as i64;
         let two_fa_i64 = two_fa as i64;
         let ip_restrict_i64 = ip_restrict as i64;
+
+        let updated_key = ActivationKey {
+            id: licence_id,
+            key_text: current.key_text.clone(),
+            school_name: school_name.clone(),
+            plan: plan.clone(),
+            status: current.status.clone(),
+            created_at: current.created_at.clone(),
+            expires_at: expires_at.clone(),
+            uses: current.uses,
+            hw_lock: hw_lock_i64,
+            two_fa: two_fa_i64,
+            secret_2fa: secret_2fa.clone(),
+            ip_restrict: ip_restrict_i64,
+            sec_score,
+            fingerprint: current.fingerprint.clone(),
+            activation_method: current.activation_method.clone(),
+            revocations: current.revocations,
+            key_hash: current.key_hash.clone(),
+            note: note.clone(),
+            created_by: current.created_by.clone(),
+            id_etablissement: id_etablissement.clone(),
+            synced: current.synced,
+            sync_date: current.sync_date.clone(),
+            auto_revoke: current.auto_revoke,
+        };
+
+        let key = self.key_manager.get_current_key();
+        let encrypted_key = updated_key.encrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur chiffrement: {}", e)))?;
 
         let row = sqlx::query(
             r#"
@@ -697,9 +1128,9 @@ impl LicenceService {
                 school_name = ?,
                 plan = ?,
                 expires_at = ?,
-                max_uses = ?,
                 hw_lock = ?,
                 two_fa = ?,
+                secret_2fa = ?,
                 ip_restrict = ?,
                 sec_score = ?,
                 note = ?,
@@ -708,60 +1139,64 @@ impl LicenceService {
                 sync_date = ?
             WHERE id = ?
             RETURNING id, key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
-                hw_lock, two_fa, ip_restrict, sec_score,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
+                synced, sync_date, auto_revoke
             "#
         )
-        .bind(&school_name)
-        .bind(&plan)
-        .bind(&expires_at)
-        .bind(max_uses)
-        .bind(hw_lock_i64)
-        .bind(two_fa_i64)
-        .bind(ip_restrict_i64)
-        .bind(sec_score)
-        .bind(&note)
-        .bind(&id_etablissement)
-        .bind(1)  // synced
-        .bind(Utc::now().to_rfc3339())  // sync_date
+        .bind(&encrypted_key.school_name)
+        .bind(&encrypted_key.plan)
+        .bind(&encrypted_key.expires_at)
+        .bind(encrypted_key.hw_lock)
+        .bind(encrypted_key.two_fa)
+        .bind(&encrypted_key.secret_2fa)
+        .bind(encrypted_key.ip_restrict)
+        .bind(encrypted_key.sec_score)
+        .bind(&encrypted_key.note)
+        .bind(&encrypted_key.id_etablissement)
+        .bind(encrypted_key.synced)
+        .bind(&encrypted_key.sync_date)
         .bind(licence_id)
         .fetch_one(&self.pool)
         .await?;
 
-        let key_text: String = row.get("key_text");
-        info!("📝 Licence updated: {}", key_text);
+        let encrypted_result = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+        };
 
-        Ok(ActivationKey {
-            id: row.get("id"),
-            key_text: row.get("key_text"),
-            school_name: row.get("school_name"),
-            plan: row.get("plan"),
-            status: row.get("status"),
-            created_at: row.get("created_at"),
-            expires_at: row.get("expires_at"),
-            uses: row.get("uses"),
-            max_uses: row.get("max_uses"),
-            hw_lock: row.get("hw_lock"),
-            two_fa: row.get("two_fa"),
-            ip_restrict: row.get("ip_restrict"),
-            sec_score: row.get("sec_score"),
-            fingerprint: row.get("fingerprint"),
-            activation_method: row.get("activation_method"),
-            revocations: row.get("revocations"),
-            key_hash: row.get("key_hash"),
-            note: row.get("note"),
-            created_by: row.get("created_by"),
-            id_etablissement: row.get("id_etablissement"),
-            synced: row.get("synced"),
-            sync_date: row.get("sync_date"),
-        })
+        let result = encrypted_result.decrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+        
+        info!("📝 Licence updated: {}", result.key_text);
+        Ok(result)
     }
 
     // ================================================================
-    // REVOKE
+    // REVOKE, SUSPEND, REACTIVATE
     // ================================================================
 
     pub async fn revoke_licence(&self, licence_id: i64) -> Result<ActivationKey, AppError> {
@@ -772,11 +1207,11 @@ impl LicenceService {
                 synced = 1, sync_date = ?
             WHERE id = ?
             RETURNING id, key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
-                hw_lock, two_fa, ip_restrict, sec_score,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
+                synced, sync_date, auto_revoke
             "#
         )
         .bind(Utc::now().to_rfc3339())
@@ -784,38 +1219,39 @@ impl LicenceService {
         .fetch_one(&self.pool)
         .await?;
 
-        let key_text: String = row.get("key_text");
-        info!("⛔ Licence revoked: {}", key_text);
+        let encrypted = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+        };
 
-        Ok(ActivationKey {
-            id: row.get("id"),
-            key_text: row.get("key_text"),
-            school_name: row.get("school_name"),
-            plan: row.get("plan"),
-            status: row.get("status"),
-            created_at: row.get("created_at"),
-            expires_at: row.get("expires_at"),
-            uses: row.get("uses"),
-            max_uses: row.get("max_uses"),
-            hw_lock: row.get("hw_lock"),
-            two_fa: row.get("two_fa"),
-            ip_restrict: row.get("ip_restrict"),
-            sec_score: row.get("sec_score"),
-            fingerprint: row.get("fingerprint"),
-            activation_method: row.get("activation_method"),
-            revocations: row.get("revocations"),
-            key_hash: row.get("key_hash"),
-            note: row.get("note"),
-            created_by: row.get("created_by"),
-            id_etablissement: row.get("id_etablissement"),
-            synced: row.get("synced"),
-            sync_date: row.get("sync_date"),
-        })
+        let key = self.key_manager.get_current_key();
+        let result = encrypted.decrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+        
+        info!("⛔ Licence revoked: {}", result.key_text);
+        Ok(result)
     }
-
-    // ================================================================
-    // SUSPEND
-    // ================================================================
 
     pub async fn suspend_licence(&self, licence_id: i64) -> Result<ActivationKey, AppError> {
         let row = sqlx::query(
@@ -825,11 +1261,11 @@ impl LicenceService {
                 synced = 1, sync_date = ?
             WHERE id = ?
             RETURNING id, key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
-                hw_lock, two_fa, ip_restrict, sec_score,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
+                synced, sync_date, auto_revoke
             "#
         )
         .bind(Utc::now().to_rfc3339())
@@ -837,38 +1273,39 @@ impl LicenceService {
         .fetch_one(&self.pool)
         .await?;
 
-        let key_text: String = row.get("key_text");
-        info!("⏸️ Licence suspended: {}", key_text);
+        let encrypted = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+        };
 
-        Ok(ActivationKey {
-            id: row.get("id"),
-            key_text: row.get("key_text"),
-            school_name: row.get("school_name"),
-            plan: row.get("plan"),
-            status: row.get("status"),
-            created_at: row.get("created_at"),
-            expires_at: row.get("expires_at"),
-            uses: row.get("uses"),
-            max_uses: row.get("max_uses"),
-            hw_lock: row.get("hw_lock"),
-            two_fa: row.get("two_fa"),
-            ip_restrict: row.get("ip_restrict"),
-            sec_score: row.get("sec_score"),
-            fingerprint: row.get("fingerprint"),
-            activation_method: row.get("activation_method"),
-            revocations: row.get("revocations"),
-            key_hash: row.get("key_hash"),
-            note: row.get("note"),
-            created_by: row.get("created_by"),
-            id_etablissement: row.get("id_etablissement"),
-            synced: row.get("synced"),
-            sync_date: row.get("sync_date"),
-        })
+        let key = self.key_manager.get_current_key();
+        let result = encrypted.decrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+        
+        info!("⏸️ Licence suspended: {}", result.key_text);
+        Ok(result)
     }
-
-    // ================================================================
-    // REACTIVATE
-    // ================================================================
 
     pub async fn reactivate_licence(&self, licence_id: i64) -> Result<ActivationKey, AppError> {
         let row = sqlx::query(
@@ -878,11 +1315,11 @@ impl LicenceService {
                 synced = 1, sync_date = ?
             WHERE id = ?
             RETURNING id, key_text, school_name, plan, status,
-                created_at, expires_at, uses, max_uses,
-                hw_lock, two_fa, ip_restrict, sec_score,
+                created_at, expires_at, uses,
+                hw_lock, two_fa, secret_2fa, ip_restrict, sec_score,
                 fingerprint, activation_method, revocations,
                 key_hash, note, created_by, id_etablissement,
-                synced, sync_date
+                synced, sync_date, auto_revoke
             "#
         )
         .bind(Utc::now().to_rfc3339())
@@ -890,33 +1327,38 @@ impl LicenceService {
         .fetch_one(&self.pool)
         .await?;
 
-        let key_text: String = row.get("key_text");
-        info!("🔄 Licence reactivated: {}", key_text);
+        let encrypted = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+        };
 
-        Ok(ActivationKey {
-            id: row.get("id"),
-            key_text: row.get("key_text"),
-            school_name: row.get("school_name"),
-            plan: row.get("plan"),
-            status: row.get("status"),
-            created_at: row.get("created_at"),
-            expires_at: row.get("expires_at"),
-            uses: row.get("uses"),
-            max_uses: row.get("max_uses"),
-            hw_lock: row.get("hw_lock"),
-            two_fa: row.get("two_fa"),
-            ip_restrict: row.get("ip_restrict"),
-            sec_score: row.get("sec_score"),
-            fingerprint: row.get("fingerprint"),
-            activation_method: row.get("activation_method"),
-            revocations: row.get("revocations"),
-            key_hash: row.get("key_hash"),
-            note: row.get("note"),
-            created_by: row.get("created_by"),
-            id_etablissement: row.get("id_etablissement"),
-            synced: row.get("synced"),
-            sync_date: row.get("sync_date"),
-        })
+        let key = self.key_manager.get_current_key();
+        let result = encrypted.decrypt(&key.key)
+            .map_err(|e| AppError::Crypto(format!("Erreur déchiffrement: {}", e)))?;
+        
+        info!("🔄 Licence reactivated: {}", result.key_text);
+        Ok(result)
     }
 
     // ================================================================
@@ -924,7 +1366,6 @@ impl LicenceService {
     // ================================================================
 
     fn generate_key(&self) -> String {
-        use rand::Rng;
         let mut rng = rand::thread_rng();
         let segments: Vec<String> = (0..3)
             .map(|_| format!("{:04X}", rng.gen::<u16>()))
@@ -942,4 +1383,16 @@ impl LicenceService {
             + (if ip_restrict { 20 } else { 0 });
         score.min(100) as i64
     }
+}
+
+// ================================================================
+// ✅ FONCTION UTILITAIRE: Générer un secret TOTP
+// ================================================================
+
+fn generate_totp_secret() -> String {
+    use base32::Alphabet;
+    let mut rng = rand::thread_rng();
+    let mut bytes = [0u8; 20];
+    rng.fill(&mut bytes);
+    base32::encode(Alphabet::Rfc4648 { padding: false }, &bytes)
 }

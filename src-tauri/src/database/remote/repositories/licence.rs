@@ -1,18 +1,26 @@
-// src/database/remote/repositories/licence.rs - VERSION COMPLÈTE CORRIGÉE
-use sqlx::{PgPool, Row, Executor, Postgres};
-use crate::models::licence::ActivationKey;
-use anyhow::Result;
-use log::info;
+// src/database/remote/repositories/licence.rs - AVEC CHIFFREMENT (CORRIGÉ DÉFINITIVEMENT)
 
-/// ✅ Récupère toutes les licences depuis PostgreSQL
-/// ✅ CORRIGÉ: Convertit INT4 → i64, TIMESTAMPTZ → String
-pub async fn get_all(pool: &PgPool) -> Result<Vec<ActivationKey>> {
+use sqlx::{PgPool, Row, Executor, Postgres};
+use crate::models::licence::{ActivationKey, ActivationKeyEncrypted};
+use crate::crypto::CryptoKeyManager;
+use anyhow::Result;
+use log::{info, warn};
+
+// ================================================================
+// GET - Récupération des licences (AVEC DÉCHIFFREMENT)
+// ================================================================
+
+/// ✅ Récupère toutes les licences depuis PostgreSQL (AVEC DÉCHIFFREMENT)
+pub async fn get_all(
+    pool: &PgPool,
+    key_manager: &CryptoKeyManager,
+) -> Result<Vec<ActivationKey>> {
     let rows = sqlx::query(
         r#"
         SELECT 
             id, key_text, school_name, plan, status,
-            created_at, expires_at, uses, max_uses,
-            hw_lock, two_fa, ip_restrict, sec_score,
+            created_at, expires_at, uses,
+            hw_lock, two_fa, secret_2fa, ip_restrict, auto_revoke, sec_score,
             fingerprint, activation_method, revocations,
             key_hash, note, created_by, id_etablissement,
             synced, sync_date
@@ -23,91 +31,190 @@ pub async fn get_all(pool: &PgPool) -> Result<Vec<ActivationKey>> {
     .fetch_all(pool)
     .await?;
 
+    let key = key_manager.get_current_key();
     let mut keys = Vec::new();
-    for row in rows {
-        // ✅ Convertir id de INT4 à i64
-        let id_i32: i32 = row.get("id");
-        let id = id_i32 as i64;
-        
-        // ✅ Convertir TIMESTAMPTZ → String
-        let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
-        let created_at_str = created_at.to_rfc3339();
-        
-        let expires_at: chrono::DateTime<chrono::Utc> = row.get("expires_at");
-        let expires_at_str = expires_at.to_rfc3339();
-        
-        let sync_date: Option<chrono::DateTime<chrono::Utc>> = row.get("sync_date");
-        let sync_date_str = sync_date.map(|d| d.to_rfc3339());
-        
-        // ✅ Convertir uses de INT4 à i64
-        let uses_i32: i32 = row.get("uses");
-        let uses = uses_i32 as i64;
-        
-        // ✅ Convertir max_uses de INT4 à i64
-        let max_uses_i32: i32 = row.get("max_uses");
-        let max_uses = max_uses_i32 as i64;
-        
-        // ✅ Convertir hw_lock de INT4 à i64
-        let hw_lock_i32: i32 = row.get("hw_lock");
-        let hw_lock = hw_lock_i32 as i64;
-        
-        // ✅ Convertir two_fa de INT4 à i64
-        let two_fa_i32: i32 = row.get("two_fa");
-        let two_fa = two_fa_i32 as i64;
-        
-        // ✅ Convertir ip_restrict de INT4 à i64
-        let ip_restrict_i32: i32 = row.get("ip_restrict");
-        let ip_restrict = ip_restrict_i32 as i64;
-        
-        // ✅ Convertir sec_score de INT4 à i64
-        let sec_score_i32: i32 = row.get("sec_score");
-        let sec_score = sec_score_i32 as i64;
-        
-        // ✅ Convertir revocations de INT4 à i64
-        let revocations_i32: i32 = row.get("revocations");
-        let revocations = revocations_i32 as i64;
-        
-        // ✅ Convertir synced de INT4 à i64
-        let synced_i32: i32 = row.get("synced");
-        let synced = synced_i32 as i64;
 
-        keys.push(ActivationKey {
-            id,
-            key_text: row.get("key_text"),
-            school_name: row.get("school_name"),
-            plan: row.get("plan"),
-            status: row.get("status"),
-            created_at: created_at_str,
-            expires_at: expires_at_str,
-            uses,
-            max_uses,
-            hw_lock,
-            two_fa,
-            ip_restrict,
-            sec_score,
-            fingerprint: row.get("fingerprint"),
-            activation_method: row.get("activation_method"),
-            revocations,
-            key_hash: row.get("key_hash"),
-            note: row.get("note"),
-            created_by: row.get("created_by"),
-            id_etablissement: row.get("id_etablissement"),
-            synced,
-            sync_date: sync_date_str,
-        });
+    for row in rows {
+        let encrypted = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+        };
+
+        match encrypted.decrypt(&key.key) {
+            Ok(activation_key) => {
+                keys.push(activation_key);
+            }
+            Err(e) => {
+                let id: i64 = row.get("id");
+                warn!("⚠️ Erreur déchiffrement licence id={}: {}", id, e);
+            }
+        }
     }
 
     info!("📋 {} licences récupérées depuis PostgreSQL", keys.len());
     Ok(keys)
 }
 
-/// ✅ Insère ou met à jour une licence dans PostgreSQL
-/// ✅ CORRIGÉ: Convertit les dates en TIMESTAMPTZ
-pub async fn upsert<'a, E>(executor: E, key: &ActivationKey) -> Result<()>
+/// ✅ Récupère les licences non synchronisées depuis PostgreSQL
+pub async fn get_unsynced(
+    pool: &PgPool,
+    key_manager: &CryptoKeyManager,
+) -> Result<Vec<ActivationKey>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT 
+            id, key_text, school_name, plan, status,
+            created_at, expires_at, uses,
+            hw_lock, two_fa, secret_2fa, ip_restrict, auto_revoke, sec_score,
+            fingerprint, activation_method, revocations,
+            key_hash, note, created_by, id_etablissement,
+            synced, sync_date
+        FROM activation_keys
+        WHERE synced = 0
+        ORDER BY created_at ASC
+        "#
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let key = key_manager.get_current_key();
+    let mut keys = Vec::new();
+
+    for row in rows {
+        let encrypted = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+        };
+
+        match encrypted.decrypt(&key.key) {
+            Ok(activation_key) => keys.push(activation_key),
+            Err(e) => {
+                let id: i64 = row.get("id");
+                warn!("⚠️ Erreur déchiffrement licence id={}: {}", id, e);
+            }
+        }
+    }
+
+    info!("📤 {} licences non synchronisées depuis PostgreSQL", keys.len());
+    Ok(keys)
+}
+
+/// ✅ Récupère une licence par son ID depuis PostgreSQL
+pub async fn get_by_id(
+    pool: &PgPool,
+    id: i64,
+    key_manager: &CryptoKeyManager,
+) -> Result<Option<ActivationKey>> {
+    let row = sqlx::query(
+        r#"
+        SELECT 
+            id, key_text, school_name, plan, status,
+            created_at, expires_at, uses,
+            hw_lock, two_fa, secret_2fa, ip_restrict, auto_revoke, sec_score,
+            fingerprint, activation_method, revocations,
+            key_hash, note, created_by, id_etablissement,
+            synced, sync_date
+        FROM activation_keys
+        WHERE id = $1
+        "#
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = row {
+        let key = key_manager.get_current_key();
+        let encrypted = ActivationKeyEncrypted {
+            id: row.get::<i64, _>("id"),
+            key_text: row.get::<Vec<u8>, _>("key_text"),
+            school_name: row.get::<Vec<u8>, _>("school_name"),
+            plan: row.get::<Vec<u8>, _>("plan"),
+            status: row.get::<Vec<u8>, _>("status"),
+            created_at: row.get::<Vec<u8>, _>("created_at"),
+            expires_at: row.get::<Vec<u8>, _>("expires_at"),
+            uses: row.get::<i64, _>("uses"),
+            hw_lock: row.get::<i64, _>("hw_lock"),
+            two_fa: row.get::<i64, _>("two_fa"),
+            secret_2fa: row.get::<Option<Vec<u8>>, _>("secret_2fa"),
+            ip_restrict: row.get::<i64, _>("ip_restrict"),
+            auto_revoke: row.get::<i64, _>("auto_revoke"),
+            sec_score: row.get::<i64, _>("sec_score"),
+            fingerprint: row.get::<Option<Vec<u8>>, _>("fingerprint"),
+            activation_method: row.get::<Vec<u8>, _>("activation_method"),
+            revocations: row.get::<i64, _>("revocations"),
+            key_hash: row.get::<Vec<u8>, _>("key_hash"),
+            note: row.get::<Option<Vec<u8>>, _>("note"),
+            created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
+            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            synced: row.get::<i64, _>("synced"),
+            sync_date: row.get::<Option<String>, _>("sync_date"),
+        };
+
+        let activation_key = encrypted.decrypt(&key.key)?;
+        Ok(Some(activation_key))
+    } else {
+        Ok(None)
+    }
+}
+
+// ================================================================
+// UPSERT - Insertion/Mise à jour (AVEC CHIFFREMENT)
+// ================================================================
+
+/// ✅ Insère ou met à jour une licence dans PostgreSQL (AVEC CHIFFREMENT)
+pub async fn upsert<'a, E>(
+    executor: E,
+    key: &ActivationKey,
+    key_manager: &CryptoKeyManager,
+) -> Result<()>
 where
     E: Executor<'a, Database = Postgres>,
 {
-    // ✅ Convertir les dates en TIMESTAMPTZ
+    let crypto_key = key_manager.get_current_key();
+    let encrypted = key.encrypt(&crypto_key.key)?;
+    
     let created_at = chrono::DateTime::parse_from_rfc3339(&key.created_at)
         .map(|dt| dt.with_timezone(&chrono::Utc))
         .unwrap_or_else(|_| chrono::Utc::now());
@@ -124,12 +231,12 @@ where
         r#"
         INSERT INTO activation_keys (
             id, key_text, school_name, plan, status,
-            created_at, expires_at, uses, max_uses,
-            hw_lock, two_fa, ip_restrict, sec_score,
+            created_at, expires_at, uses,
+            hw_lock, two_fa, secret_2fa, ip_restrict, auto_revoke, sec_score,
             fingerprint, activation_method, revocations,
             key_hash, note, created_by, id_etablissement,
             synced, sync_date
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
         ON CONFLICT (id) DO UPDATE SET
             key_text = EXCLUDED.key_text,
             school_name = EXCLUDED.school_name,
@@ -137,10 +244,11 @@ where
             status = EXCLUDED.status,
             expires_at = EXCLUDED.expires_at,
             uses = EXCLUDED.uses,
-            max_uses = EXCLUDED.max_uses,
             hw_lock = EXCLUDED.hw_lock,
             two_fa = EXCLUDED.two_fa,
+            secret_2fa = EXCLUDED.secret_2fa,
             ip_restrict = EXCLUDED.ip_restrict,
+            auto_revoke = EXCLUDED.auto_revoke,
             sec_score = EXCLUDED.sec_score,
             fingerprint = EXCLUDED.fingerprint,
             activation_method = EXCLUDED.activation_method,
@@ -153,35 +261,116 @@ where
             sync_date = EXCLUDED.sync_date
         "#
     )
-    .bind(key.id)  // ✅ i64
-    .bind(&key.key_text)
-    .bind(&key.school_name)
-    .bind(&key.plan)
-    .bind(&key.status)
-    .bind(created_at)  // ✅ TIMESTAMPTZ
-    .bind(expires_at)  // ✅ TIMESTAMPTZ
-    .bind(key.uses)    // ✅ i64
-    .bind(key.max_uses) // ✅ i64
-    .bind(key.hw_lock)  // ✅ i64
-    .bind(key.two_fa)   // ✅ i64
-    .bind(key.ip_restrict) // ✅ i64
-    .bind(key.sec_score) // ✅ i64
-    .bind(&key.fingerprint)
-    .bind(&key.activation_method)
-    .bind(key.revocations) // ✅ i64
-    .bind(&key.key_hash)
-    .bind(&key.note)
-    .bind(&key.created_by)
-    .bind(&key.id_etablissement)
-    .bind(1)  // synced
-    .bind(sync_date)  // ✅ TIMESTAMPTZ
+    .bind(encrypted.id)
+    .bind(&encrypted.key_text)
+    .bind(&encrypted.school_name)
+    .bind(&encrypted.plan)
+    .bind(&encrypted.status)
+    .bind(created_at)
+    .bind(expires_at)
+    .bind(encrypted.uses)          // ✅ i64 (NON CHIFFRÉ)
+    .bind(encrypted.hw_lock)       // ✅ i64 (NON CHIFFRÉ)
+    .bind(encrypted.two_fa)        // ✅ i64 (NON CHIFFRÉ)
+    .bind(&encrypted.secret_2fa)
+    .bind(encrypted.ip_restrict)   // ✅ i64 (NON CHIFFRÉ)
+    .bind(encrypted.auto_revoke)   // ✅ i64 (NON CHIFFRÉ)
+    .bind(encrypted.sec_score)     // ✅ i64 (NON CHIFFRÉ)
+    .bind(&encrypted.fingerprint)
+    .bind(&encrypted.activation_method)
+    .bind(encrypted.revocations)   // ✅ i64 (NON CHIFFRÉ)
+    .bind(&encrypted.key_hash)
+    .bind(&encrypted.note)
+    .bind(&encrypted.created_by)
+    .bind(&encrypted.id_etablissement)
+    .bind(encrypted.synced)        // ✅ i64 (NON CHIFFRÉ)
+    .bind(sync_date)
     .execute(executor)
     .await?;
 
+    info!("✅ Licence synchronisée vers PostgreSQL (chiffrée): id={}", key.id);
     Ok(())
 }
 
-/// ✅ Version simplifiée pour PgPool
-pub async fn upsert_simple(pool: &PgPool, key: &ActivationKey) -> Result<()> {
-    upsert(pool, key).await
+/// ✅ Version simplifiée pour PgPool (AVEC CHIFFREMENT)
+pub async fn upsert_simple(
+    pool: &PgPool,
+    key: &ActivationKey,
+    key_manager: &CryptoKeyManager,
+) -> Result<()> {
+    upsert(pool, key, key_manager).await
+}
+
+// ================================================================
+// DELETE - Suppression
+// ================================================================
+
+pub async fn delete(
+    pool: &PgPool,
+    id: i64,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "DELETE FROM activation_keys WHERE id = $1"
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    
+    let deleted = result.rows_affected() > 0;
+    if deleted {
+        info!("🗑️ Licence supprimée de PostgreSQL: id={}", id);
+    }
+    
+    Ok(deleted)
+}
+
+// ================================================================
+// COUNT - Compteurs
+// ================================================================
+
+pub async fn count_by_status(
+    pool: &PgPool,
+    status: &str,
+) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activation_keys WHERE status = $1"
+    )
+    .bind(status)
+    .fetch_one(pool)
+    .await?;
+    
+    Ok(count)
+}
+
+pub async fn count_all(pool: &PgPool) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activation_keys"
+    )
+    .fetch_one(pool)
+    .await?;
+    
+    Ok(count)
+}
+
+// ================================================================
+// BATCH - Synchronisation en masse
+// ================================================================
+
+pub async fn upsert_batch(
+    pool: &PgPool,
+    keys: &[ActivationKey],
+    key_manager: &CryptoKeyManager,
+) -> Result<usize> {
+    let mut success_count = 0;
+    
+    for key in keys {
+        match upsert(pool, key, key_manager).await {
+            Ok(_) => success_count += 1,
+            Err(e) => {
+                warn!("⚠️ Erreur synchronisation licence id={}: {}", key.id, e);
+            }
+        }
+    }
+    
+    info!("✅ {} licences synchronisées vers PostgreSQL sur {}", success_count, keys.len());
+    Ok(success_count)
 }

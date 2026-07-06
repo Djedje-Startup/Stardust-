@@ -1,7 +1,7 @@
 -- ============================================================================
--- STARDUST - Base de données SQLite COMPLÈTE (CORRIGÉE)
+-- STARDUST - Base de données SQLite COMPLÈTE (SANS max_uses)
 -- ============================================================================
--- Version: 2.1.0
+-- Version: 2.2.0
 -- Description: Gestion des licences, activation_keys, abonnements, offres, paiements
 -- OFFRES DISPONIBLES: Basic, Premium, Gold (3 plans × 4 durées = 12 offres)
 -- ============================================================================
@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS Etablissement (
     numero_agrement TEXT,
     numero_fiscal TEXT,
     registre_commerciale TEXT,
-    type_etablissement TEXT NOT NULL CHECK(type_etablissement IN ('PUBLIC', 'PRIVE', 'MIXTE')),
+    type_etablissement TEXT NOT NULL,
     statut_juridique TEXT NOT NULL CHECK(statut_juridique IN ('SARL', 'SA', 'ASSOCIATION', 'GIE', 'AUTRE')),
     pays TEXT NOT NULL,
     region TEXT NOT NULL,
@@ -68,50 +68,90 @@ CREATE INDEX idx_clients_email ON clients(email);
 CREATE INDEX idx_clients_name ON clients(name);
 
 -- ============================================================================
--- 2. TABLE DES CLÉS D'ACTIVATION
--- ============================================================================
--- ✅ MODIFICATION: plan accepte Basic, Premium, Gold uniquement
+-- 2. TABLE DES CLÉS D'ACTIVATION (SANS max_uses)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS activation_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     client_id INTEGER,
     id_etablissement TEXT,
+    
     key_text TEXT NOT NULL UNIQUE,
     school_name TEXT NOT NULL,
-    plan TEXT NOT NULL CHECK(plan IN ('Basic', 'Premium', 'Gold')),
+    
+    -- ✅ PLUS DE CHECK : plan accepte toutes les valeurs
+    plan TEXT NOT NULL,
+    
     status TEXT NOT NULL CHECK(status IN ('active', 'expired', 'suspended', 'revoked')),
+    
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
+    
     uses INTEGER NOT NULL DEFAULT 0,
-    max_uses INTEGER NOT NULL DEFAULT 150,
-    hw_lock INTEGER NOT NULL DEFAULT 0 CHECK(hw_lock IN (0, 1)),
-    two_fa INTEGER NOT NULL DEFAULT 0 CHECK(two_fa IN (0, 1)),
-    ip_restrict INTEGER NOT NULL DEFAULT 0 CHECK(ip_restrict IN (0, 1)),
-    auto_revoke INTEGER NOT NULL DEFAULT 0 CHECK(auto_revoke IN (0, 1)),
-    fingerprint TEXT,
+    -- ✅ max_uses SUPPRIMÉ
+    
     last_used TEXT,
     city TEXT,
-    sec_score INTEGER NOT NULL DEFAULT 0 CHECK(sec_score BETWEEN 0 AND 100),
+    
+    hw_lock INTEGER NOT NULL DEFAULT 0,
+    two_fa INTEGER NOT NULL DEFAULT 0 ,
+    secret_2fa TEXT,
+    ip_restrict INTEGER NOT NULL DEFAULT 0 ,
+    auto_revoke INTEGER NOT NULL DEFAULT 0 ,
+    fingerprint TEXT,
+    sec_score INTEGER NOT NULL DEFAULT 0,
+    activation_method TEXT NOT NULL ,
     revocations INTEGER NOT NULL DEFAULT 0,
     key_hash TEXT NOT NULL,
-    activation_method TEXT NOT NULL CHECK(activation_method IN ('online', 'usb', 'file')),
     note TEXT,
     created_by TEXT,
-    synced INTEGER NOT NULL DEFAULT 0 CHECK(synced IN (0, 1)),
+    synced INTEGER NOT NULL DEFAULT 0 ,
     sync_date TEXT,
     
     FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE SET NULL
 );
 
-CREATE INDEX idx_activation_keys_status ON activation_keys(status);
-CREATE INDEX idx_activation_keys_plan ON activation_keys(plan);
-CREATE INDEX idx_activation_keys_school ON activation_keys(school_name);
-CREATE INDEX idx_activation_keys_expires ON activation_keys(expires_at);
-CREATE INDEX idx_activation_keys_fingerprint ON activation_keys(fingerprint);
-CREATE INDEX idx_activation_keys_client ON activation_keys(client_id);
-CREATE INDEX idx_activation_keys_etablissement ON activation_keys(id_etablissement);
+-- ============================================================================
+-- INDEX POUR ACTIVATION_KEYS (SQLite)
+-- ============================================================================
 
+-- Recherche par clé
+CREATE INDEX IF NOT EXISTS idx_activation_keys_key_text ON activation_keys(key_text);
+
+-- Filtrage par statut
+CREATE INDEX IF NOT EXISTS idx_activation_keys_status ON activation_keys(status);
+
+-- Filtrage par plan
+CREATE INDEX IF NOT EXISTS idx_activation_keys_plan ON activation_keys(plan);
+
+-- Synchronisation
+CREATE INDEX IF NOT EXISTS idx_activation_keys_synced ON activation_keys(synced);
+
+-- Recherche par établissement
+CREATE INDEX IF NOT EXISTS idx_activation_keys_etablissement ON activation_keys(id_etablissement);
+
+-- Pour les expirations
+CREATE INDEX IF NOT EXISTS idx_activation_keys_expires ON activation_keys(expires_at);
+
+-- ✅ Sécurité 2FA - Recherche par secret
+CREATE INDEX IF NOT EXISTS idx_activation_keys_secret_2fa ON activation_keys(secret_2fa) 
+    WHERE secret_2fa IS NOT NULL;
+
+-- ✅ Index pour les clés actives
+CREATE INDEX IF NOT EXISTS idx_activation_keys_active 
+    ON activation_keys(key_text, status) 
+    WHERE status = 'active';
+
+-- ✅ Index pour les clés expirées
+CREATE INDEX IF NOT EXISTS idx_activation_keys_expired 
+    ON activation_keys(expires_at, status) 
+    WHERE status = 'active';
+
+-- ✅ Index pour le HW Lock
+CREATE INDEX IF NOT EXISTS idx_activation_keys_fingerprint 
+    ON activation_keys(fingerprint) 
+    WHERE hw_lock = 1;
+    
 -- ============================================================================
 -- 3. TABLE DES LICENCES
 -- ============================================================================
@@ -209,6 +249,8 @@ CREATE TABLE IF NOT EXISTS used_challenges (
     licence_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
     used_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    expires_at DATETIME DEFAULT (datetime('now', '+5 minutes')),  -- ✅ TTL
+    source TEXT DEFAULT 'surya',  -- ✅ ORIGINE
     ip_address TEXT,
     synced INTEGER NOT NULL DEFAULT 0,
     sync_date DATETIME,
@@ -218,11 +260,11 @@ CREATE TABLE IF NOT EXISTS used_challenges (
 
 CREATE INDEX idx_used_challenges_licence ON used_challenges(licence_id);
 CREATE INDEX idx_used_challenges_device ON used_challenges(device_id);
+CREATE INDEX idx_used_challenges_expires ON used_challenges(expires_at);
+CREATE INDEX idx_used_challenges_source ON used_challenges(source);
 
 -- ============================================================================
 -- 7. TABLE DES OFFRES
--- ============================================================================
--- ✅ UNIQUEMENT: Basic, Premium, Gold
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS offres (
@@ -300,19 +342,22 @@ CREATE INDEX idx_offres_cache_prix ON offres_cache(prix);
 CREATE INDEX idx_offres_cache_code ON offres_cache(code);
 
 -- ============================================================================
--- 8. TABLE DES ABONNEMENTS (CORRIGÉE)
+-- 8. TABLE DES ABONNEMENTS
 -- ============================================================================
--- ✅ MODIFICATION: plan CHECK en ('Basic', 'Premium', 'Gold')
+
+-- ============================================================================
+-- 8. TABLE DES ABONNEMENTS (SQLite)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS abonnements (
     abonnement_id TEXT PRIMARY KEY,
     id_etablissement TEXT NOT NULL,
     licence_id TEXT NOT NULL,
-    offre_id TEXT,
+    offre_id TEXT,  -- ✅ Ajouté
     
-    -- ✅ CORRIGÉ: plan en Basic, Premium, Gold (capitalisé)
-    plan TEXT NOT NULL CHECK (plan IN ('Basic', 'Premium', 'Gold')),
+    -- ✅ PLUS DE CHECK : plan accepte toutes les valeurs
+    plan TEXT NOT NULL,
+    
     duree TEXT NOT NULL CHECK (duree IN ('MENSUEL', 'TRIMESTRIEL', 'SEMESTRIEL', 'ANNUEL', 'A_VIE')),
     
     montant_original INTEGER NOT NULL,
@@ -349,12 +394,17 @@ CREATE TABLE IF NOT EXISTS abonnements (
     CHECK (montant_final >= 0)
 );
 
+-- ✅ Index pour la colonne offre_id
+CREATE INDEX idx_abonnements_offre ON abonnements(offre_id);
+
+-- ✅ Index existants
 CREATE INDEX idx_abonnements_etablissement ON abonnements(id_etablissement);
 CREATE INDEX idx_abonnements_licence ON abonnements(licence_id);
-CREATE INDEX idx_abonnements_offre ON abonnements(offre_id);
 CREATE INDEX idx_abonnements_statut ON abonnements(statut);
 CREATE INDEX idx_abonnements_date_fin ON abonnements(date_fin);
 CREATE INDEX idx_abonnements_prochain_paiement ON abonnements(date_prochain_paiement);
+CREATE INDEX idx_abonnements_grace_period ON abonnements(grace_period_jours);
+CREATE INDEX idx_abonnements_actif ON abonnements(licence_id, statut) WHERE statut = 'ACTIF';
 
 -- ============================================================================
 -- 9. TABLE DES TRANSACTIONS DE PAIEMENT
@@ -737,8 +787,6 @@ CREATE TABLE IF NOT EXISTS platform_settings (
 -- ============================================================================
 -- INSERTION DES OFFRES PAR DÉFAUT
 -- ============================================================================
--- ✅ UNIQUEMENT: Basic, Premium, Gold (3 plans × 4 durées = 12 offres)
--- ============================================================================
 
 INSERT OR IGNORE INTO offres (offre_id, code, nom, description, duree, prix, devise, fonctionnalites, est_populaire, ordre_affichage) VALUES
 
@@ -844,6 +892,41 @@ BEGIN
         datetime('now')
     );
 END;
+
+-- ============================================================================
+-- TABLE: licence_allowed_ips (SQLite)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS licence_allowed_ips (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    licence_id TEXT NOT NULL,
+    ip_address TEXT NOT NULL,
+    ip_range TEXT,
+    description TEXT,
+    created_at TEXT NOT NULL,
+    created_by TEXT,
+    synced INTEGER NOT NULL DEFAULT 0 CHECK(synced IN (0, 1)),
+    sync_date TEXT,
+    
+    FOREIGN KEY (licence_id) REFERENCES licences(licence_id) ON DELETE CASCADE,
+    UNIQUE(licence_id, ip_address)
+);
+
+CREATE INDEX idx_licence_allowed_ips_licence ON licence_allowed_ips(licence_id);
+CREATE INDEX idx_licence_allowed_ips_ip ON licence_allowed_ips(ip_address);
+
+
+CREATE TABLE IF NOT EXISTS recovery_cache (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    etablissement_id TEXT NOT NULL UNIQUE,
+    data TEXT NOT NULL,
+    restored_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    device_id TEXT
+);
+
+-- ✅ Index
+CREATE INDEX idx_recovery_cache_etablissement ON recovery_cache(etablissement_id);
+CREATE INDEX idx_recovery_cache_expires ON recovery_cache(expires_at);
 
 -- ============================================================================
 -- FIN DE LA BASE DE DONNÉES SQLITE COMPLÈTE

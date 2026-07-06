@@ -1,7 +1,7 @@
 -- ============================================================================
--- STARDUST - Base de données PostgreSQL COMPLÈTE (CORRIGÉE)
+-- STARDUST - Base de données PostgreSQL COMPLÈTE (SANS max_uses)
 -- ============================================================================
--- Version: 2.1.0
+-- Version: 2.2.0
 -- Description: Gestion des licences, activation_keys, abonnements, offres, paiements
 -- OFFRES DISPONIBLES: Basic, Premium, Gold (3 plans × 4 durées = 12 offres)
 -- ============================================================================
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS Etablissement (
     numero_agrement TEXT,
     numero_fiscal TEXT,
     registre_commerciale TEXT,
-    type_etablissement TEXT NOT NULL CHECK(type_etablissement IN ('PUBLIC', 'PRIVE', 'MIXTE')),
+    type_etablissement TEXT NOT NULL ,
     statut_juridique TEXT NOT NULL CHECK(statut_juridique IN ('SARL', 'SA', 'ASSOCIATION', 'GIE', 'AUTRE')),
     pays TEXT NOT NULL,
     region TEXT NOT NULL,
@@ -91,48 +91,100 @@ CREATE TRIGGER trg_clients_update_timestamp
     EXECUTE FUNCTION update_timestamp();
 
 -- ============================================================================
--- 2. TABLE DES CLÉS D'ACTIVATION (Stardust)
--- ============================================================================
--- ✅ MODIFICATION: plan accepte Basic, Premium, Gold uniquement
+-- 2. TABLE DES CLÉS D'ACTIVATION (SANS max_uses)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS activation_keys (
     id SERIAL PRIMARY KEY,
     client_id INTEGER REFERENCES clients(id) ON DELETE SET NULL,
-    id_etablissement TEXT,
+    id_etablissement UUID REFERENCES Etablissement(id_etablissement) ON DELETE SET NULL ON UPDATE CASCADE,
+    
     key_text TEXT NOT NULL UNIQUE,
     school_name TEXT NOT NULL,
-    plan TEXT NOT NULL CHECK(plan IN ('Basic', 'Premium', 'Gold')),
+    
+    -- ✅ PLUS DE CHECK : plan accepte toutes les valeurs
+    plan TEXT NOT NULL,
+    
     status TEXT NOT NULL CHECK(status IN ('active', 'expired', 'suspended', 'revoked')),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at TIMESTAMPTZ NOT NULL,
+    
     uses INTEGER NOT NULL DEFAULT 0,
-    max_uses INTEGER NOT NULL DEFAULT 150,
-    hw_lock INTEGER NOT NULL DEFAULT 0 CHECK(hw_lock IN (0, 1)),
-    two_fa INTEGER NOT NULL DEFAULT 0 CHECK(two_fa IN (0, 1)),
-    ip_restrict INTEGER NOT NULL DEFAULT 0 CHECK(ip_restrict IN (0, 1)),
-    auto_revoke INTEGER NOT NULL DEFAULT 0 CHECK(auto_revoke IN (0, 1)),
-    fingerprint TEXT,
+    -- ✅ max_uses SUPPRIMÉ
+    
     last_used TIMESTAMPTZ,
     city TEXT,
-    sec_score INTEGER NOT NULL DEFAULT 0 CHECK(sec_score BETWEEN 0 AND 100),
+    
+    hw_lock INTEGER NOT NULL DEFAULT 0,
+    two_fa INTEGER NOT NULL DEFAULT 0,
+    secret_2fa TEXT,
+    ip_restrict INTEGER NOT NULL DEFAULT 0,
+    auto_revoke INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT,
+    sec_score INTEGER NOT NULL DEFAULT 0,
+    activation_method TEXT NOT NULL ,
     revocations INTEGER NOT NULL DEFAULT 0,
     key_hash TEXT NOT NULL,
-    activation_method TEXT NOT NULL CHECK(activation_method IN ('online', 'usb', 'file')),
     note TEXT,
     created_by TEXT,
-    synced INTEGER NOT NULL DEFAULT 0 CHECK(synced IN (0, 1)),
+    synced INTEGER NOT NULL DEFAULT 0,
     sync_date TIMESTAMPTZ
 );
 
-CREATE INDEX idx_activation_keys_status ON activation_keys(status);
-CREATE INDEX idx_activation_keys_plan ON activation_keys(plan);
-CREATE INDEX idx_activation_keys_school ON activation_keys(school_name);
-CREATE INDEX idx_activation_keys_expires ON activation_keys(expires_at);
-CREATE INDEX idx_activation_keys_fingerprint ON activation_keys(fingerprint);
-CREATE INDEX idx_activation_keys_client ON activation_keys(client_id);
-CREATE INDEX idx_activation_keys_key_hash ON activation_keys(key_hash);
-CREATE INDEX idx_activation_keys_etablissement ON activation_keys(id_etablissement);
+-- ============================================================================
+-- INDEX POUR ACTIVATION_KEYS (PostgreSQL)
+-- ============================================================================
+
+-- Recherche par clé (requête la plus fréquente)
+CREATE INDEX IF NOT EXISTS idx_activation_keys_key_text ON activation_keys(key_text);
+
+-- Filtrage par statut
+CREATE INDEX IF NOT EXISTS idx_activation_keys_status ON activation_keys(status);
+
+-- Filtrage par plan
+CREATE INDEX IF NOT EXISTS idx_activation_keys_plan ON activation_keys(plan);
+
+-- Synchronisation
+CREATE INDEX IF NOT EXISTS idx_activation_keys_synced ON activation_keys(synced);
+
+-- Recherche par établissement
+CREATE INDEX IF NOT EXISTS idx_activation_keys_etablissement ON activation_keys(id_etablissement);
+
+-- Pour les expirations
+CREATE INDEX IF NOT EXISTS idx_activation_keys_expires ON activation_keys(expires_at);
+
+-- ✅ Sécurité 2FA - Recherche par secret
+CREATE INDEX IF NOT EXISTS idx_activation_keys_secret_2fa ON activation_keys(secret_2fa) 
+    WHERE secret_2fa IS NOT NULL;
+
+-- ✅ Index composite pour les recherches de licence active
+CREATE INDEX IF NOT EXISTS idx_activation_keys_active 
+    ON activation_keys(key_text, status) 
+    WHERE status = 'active';
+
+-- ✅ Index pour les clés expirées
+CREATE INDEX IF NOT EXISTS idx_activation_keys_expired 
+    ON activation_keys(expires_at, status) 
+    WHERE status = 'active';
+
+-- ✅ Index pour le HW Lock
+CREATE INDEX IF NOT EXISTS idx_activation_keys_fingerprint 
+    ON activation_keys(fingerprint) 
+    WHERE hw_lock = 1;
+
+-- ============================================================================
+-- COMMENTAIRES
+-- ============================================================================
+
+COMMENT ON TABLE activation_keys IS 'Clés d''activation avec sécurités avancées (HW Lock, 2FA, IP Restrict, Auto-revoke)';
+COMMENT ON COLUMN activation_keys.hw_lock IS 'Hardware Lock : lie la clé à l''empreinte matérielle de l''appareil';
+COMMENT ON COLUMN activation_keys.secret_2fa IS 'Secret TOTP pour l''authentification à deux facteurs (Google Authenticator)';
+COMMENT ON COLUMN activation_keys.two_fa IS '2FA activée (1) ou désactivée (0)';
+COMMENT ON COLUMN activation_keys.ip_restrict IS 'Restriction IP activée (1) ou désactivée (0)';
+COMMENT ON COLUMN activation_keys.auto_revoke IS 'Révocation automatique activée (1) ou désactivée (0)';
+COMMENT ON COLUMN activation_keys.sec_score IS 'Score de sécurité (0-100) calculé automatiquement';
+COMMENT ON COLUMN activation_keys.fingerprint IS 'Empreinte de l''appareil pour le HW Lock';
 
 CREATE TRIGGER trg_activation_keys_update_timestamp
     BEFORE UPDATE ON activation_keys
@@ -159,7 +211,7 @@ CREATE INDEX idx_key_events_key_id ON activation_key_events(activation_key_id);
 CREATE INDEX idx_key_events_time ON activation_key_events(event_time);
 
 -- ============================================================================
--- 4. TABLE DES LICENCES (Licences activées par les écoles)
+-- 4. TABLE DES LICENCES
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS licences (
@@ -240,6 +292,8 @@ CREATE TABLE IF NOT EXISTS used_challenges (
     licence_id UUID NOT NULL REFERENCES licences(licence_id) ON DELETE CASCADE,
     device_id TEXT NOT NULL,
     used_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    expires_at TIMESTAMPTZ DEFAULT (CURRENT_TIMESTAMP + INTERVAL '5 minutes'),
+    source TEXT DEFAULT 'surya',
     ip_address TEXT,
     synced INTEGER NOT NULL DEFAULT 0,
     sync_date TIMESTAMPTZ
@@ -247,11 +301,11 @@ CREATE TABLE IF NOT EXISTS used_challenges (
 
 CREATE INDEX idx_used_challenges_licence ON used_challenges(licence_id);
 CREATE INDEX idx_used_challenges_device ON used_challenges(device_id);
+CREATE INDEX idx_used_challenges_expires ON used_challenges(expires_at);
+CREATE INDEX idx_used_challenges_source ON used_challenges(source);
 
 -- ============================================================================
 -- 7. TABLE DES OFFRES
--- ============================================================================
--- ✅ UNIQUEMENT: Basic, Premium, Gold (3 plans × 4 durées = 12 offres)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS offres (
@@ -301,19 +355,18 @@ CREATE TRIGGER trg_offres_update_timestamp
     EXECUTE FUNCTION update_timestamp();
 
 -- ============================================================================
--- 8. TABLE DES ABONNEMENTS (CORRIGÉE)
--- ============================================================================
--- ✅ MODIFICATION: plan CHECK en ('Basic', 'Premium', 'Gold')
+-- 8. TABLE DES ABONNEMENTS (PostgreSQL)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS abonnements (
     abonnement_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     id_etablissement UUID NOT NULL,
-    licence_id UUID NOT NULL REFERENCES licences(licence_id) ON DELETE CASCADE,
-    offre_id UUID REFERENCES offres(offre_id) ON DELETE SET NULL,
+    licence_id UUID NOT NULL,
+    offre_id UUID,  -- ✅ Ajouté
     
-    -- ✅ CORRIGÉ: plan en Basic, Premium, Gold (capitalisé)
-    plan TEXT NOT NULL CHECK (plan IN ('Basic', 'Premium', 'Gold')),
+    -- ✅ PLUS DE CHECK : plan accepte toutes les valeurs
+    plan TEXT NOT NULL,
+    
     duree TEXT NOT NULL CHECK (duree IN ('MENSUEL', 'TRIMESTRIEL', 'SEMESTRIEL', 'ANNUEL', 'A_VIE')),
     
     montant_original INTEGER NOT NULL,
@@ -342,18 +395,30 @@ CREATE TABLE IF NOT EXISTS abonnements (
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     
+    FOREIGN KEY (licence_id) REFERENCES licences(licence_id) ON DELETE CASCADE,
+    FOREIGN KEY (offre_id) REFERENCES offres(offre_id) ON DELETE SET NULL,
+    
     CHECK (montant_final = montant_original - montant_remise),
     CHECK (montant_remise >= 0),
     CHECK (montant_final >= 0)
 );
 
+-- ✅ Index pour la colonne offre_id
+CREATE INDEX idx_abonnements_offre ON abonnements(offre_id);
+
+-- ✅ Index existants
 CREATE INDEX idx_abonnements_etablissement ON abonnements(id_etablissement);
 CREATE INDEX idx_abonnements_licence ON abonnements(licence_id);
-CREATE INDEX idx_abonnements_offre ON abonnements(offre_id);
 CREATE INDEX idx_abonnements_statut ON abonnements(statut);
 CREATE INDEX idx_abonnements_date_fin ON abonnements(date_fin);
 CREATE INDEX idx_abonnements_prochain_paiement ON abonnements(date_prochain_paiement);
 CREATE INDEX idx_abonnements_grace_period ON abonnements(grace_period_jours);
+
+-- ✅ Index pour les abonnements actifs
+CREATE INDEX idx_abonnements_actif ON abonnements(licence_id, statut) WHERE statut = 'ACTIF';
+
+-- ✅ Index pour les renouvellements automatiques
+CREATE INDEX idx_abonnements_renouvellement ON abonnements(renouvellement_auto, date_prochain_paiement) WHERE renouvellement_auto = TRUE;
 
 CREATE TRIGGER trg_abonnements_update_timestamp
     BEFORE UPDATE ON abonnements
@@ -532,7 +597,7 @@ CREATE TRIGGER trg_configuration_paiement_update_timestamp
     EXECUTE FUNCTION update_timestamp();
 
 -- ============================================================================
--- 14. TABLE CACHE LICENCE (pour Surya)
+-- 14. TABLE CACHE LICENCE
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS licence_cache (
@@ -832,8 +897,6 @@ $$ LANGUAGE plpgsql;
 -- ============================================================================
 -- INSERTION DES OFFRES PAR DÉFAUT
 -- ============================================================================
--- ✅ UNIQUEMENT: Basic, Premium, Gold (3 plans × 4 durées = 12 offres)
--- ============================================================================
 
 INSERT INTO offres (code, nom, description, duree, prix, devise, fonctionnalites, est_populaire, ordre_affichage) VALUES
 
@@ -893,6 +956,77 @@ INSERT INTO offres (code, nom, description, duree, prix, devise, fonctionnalites
 ('GOLD_A_VIE', 'Gold À vie', 
  'Payez une fois, utilisez toujours - Gold', 'A_VIE', 850000, 'XOF', 
  '{"users": 50, "storage": "100GB", "support": "24/7", "parents": true, "api": true, "analytics": true}', FALSE, 12);
+
+-- ============================================================================
+-- TABLE: licence_allowed_ips
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS licence_allowed_ips (
+    id SERIAL PRIMARY KEY,
+    licence_id UUID NOT NULL REFERENCES licences(licence_id) ON DELETE CASCADE,
+    ip_address TEXT NOT NULL,
+    ip_range TEXT,
+    description TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_by TEXT,
+    synced INTEGER NOT NULL DEFAULT 0 CHECK(synced IN (0, 1)),
+    sync_date TIMESTAMPTZ,
+    
+    UNIQUE(licence_id, ip_address)
+);
+
+CREATE INDEX idx_licence_allowed_ips_licence ON licence_allowed_ips(licence_id);
+CREATE INDEX idx_licence_allowed_ips_ip ON licence_allowed_ips(ip_address);
+
+-- ============================================================================
+-- TABLE: recovery_otps
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS recovery_otps (
+    id BIGSERIAL PRIMARY KEY,
+    etablissement_id TEXT NOT NULL,
+    otp TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    attempts INTEGER DEFAULT 0,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(etablissement_id)
+);
+
+-- ============================================================================
+-- TABLE: recovery_attempts
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS recovery_attempts (
+    id BIGSERIAL PRIMARY KEY,
+    etablissement_id TEXT NOT NULL,
+    ip_address TEXT NOT NULL,
+    user_agent TEXT,
+    status TEXT DEFAULT 'INITIATED',
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- ============================================================================
+-- TABLE: recovery_logs
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS recovery_logs (
+    id BIGSERIAL PRIMARY KEY,
+    etablissement_id TEXT NOT NULL,
+    device_id TEXT,
+    ip_address TEXT NOT NULL,
+    status TEXT NOT NULL,
+    message TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- ============================================================================
+-- INDEX POUR LES TABLES DE RECOVERY
+-- ============================================================================
+
+CREATE INDEX idx_recovery_otps_etablissement ON recovery_otps(etablissement_id);
+CREATE INDEX idx_recovery_attempts_etablissement ON recovery_attempts(etablissement_id);
+CREATE INDEX idx_recovery_logs_etablissement ON recovery_logs(etablissement_id);
+CREATE INDEX idx_recovery_otps_expires ON recovery_otps(expires_at);
 
 -- ============================================================================
 -- FIN DE LA BASE DE DONNÉES COMPLÈTE

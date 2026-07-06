@@ -1,9 +1,11 @@
-// src/sync/engine.rs - VERSION COMPLÈTE CORRIGÉE
+// src/sync/engine.rs - AVEC CHIFFREMENT (SANS max_uses - CORRIGÉ)
+
 use sqlx::{SqlitePool, PgPool, Row};
 use anyhow::Result;
 use log::{info, error, warn};
 use crate::database::local::repositories as LocalRepo;
 use crate::database::remote::repositories as RemoteRepo;
+use crate::crypto::CryptoKeyManager;
 use serde_json::Value as JsonValue;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -11,11 +13,16 @@ use uuid::Uuid;
 pub struct SyncEngine {
     local: SqlitePool,
     remote: PgPool,
+    key_manager: CryptoKeyManager,
 }
 
 impl SyncEngine {
-    pub fn new(local: SqlitePool, remote: PgPool) -> Self {
-        Self { local, remote }
+    pub fn new(local: SqlitePool, remote: PgPool, key_manager: CryptoKeyManager) -> Self {
+        Self {
+            local,
+            remote,
+            key_manager,
+        }
     }
 
     // ================================================================
@@ -111,7 +118,7 @@ impl SyncEngine {
     pub async fn sync_etablissements_local_to_remote(&self) -> Result<usize> {
         info!("📤 Synchronisation établissements: SQLite → PostgreSQL");
         
-        let etablissements = LocalRepo::etablissement::get_unsynced(&self.local).await?;
+        let etablissements = LocalRepo::etablissement::get_unsynced(&self.local, &self.key_manager).await?;
         
         if etablissements.is_empty() {
             info!("📤 Aucun établissement à synchroniser");
@@ -123,11 +130,9 @@ impl SyncEngine {
         let mut success_count = 0;
         let mut errors = Vec::new();
 
-        // ✅ Utiliser une transaction PostgreSQL
         let mut tx = self.remote.begin().await?;
 
         for etab in &etablissements {
-            // ✅ Vérifier que l'ID n'est pas vide
             if etab.id_etablissement.is_empty() {
                 error!("❌ ID vide pour '{}', génération forcée", etab.nom);
                 let new_id = Uuid::new_v4().to_string();
@@ -148,8 +153,7 @@ impl SyncEngine {
                 let mut etab_corrige = etab.clone();
                 etab_corrige.id_etablissement = new_id;
                 
-                // ✅ CORRECTION: Utiliser &mut *tx au lieu de &mut tx
-                match RemoteRepo::etablissement::upsert(&mut *tx, &etab_corrige).await {
+                match RemoteRepo::etablissement::upsert(&mut *tx, &etab_corrige, &self.key_manager).await {
                     Ok(_) => {
                         LocalRepo::etablissement::mark_synced(&self.local, &etab_corrige.id_etablissement).await?;
                         success_count += 1;
@@ -163,8 +167,7 @@ impl SyncEngine {
                 continue;
             }
 
-            // ✅ CORRECTION: Utiliser &mut *tx au lieu de &mut tx
-            match RemoteRepo::etablissement::upsert(&mut *tx, etab).await {
+            match RemoteRepo::etablissement::upsert(&mut *tx, etab, &self.key_manager).await {
                 Ok(_) => {
                     LocalRepo::etablissement::mark_synced(&self.local, &etab.id_etablissement).await?;
                     success_count += 1;
@@ -194,7 +197,7 @@ impl SyncEngine {
     pub async fn sync_etablissements_remote_to_local(&self) -> Result<usize> {
         info!("📥 Synchronisation établissements: PostgreSQL → SQLite");
         
-        let etablissements = RemoteRepo::etablissement::get_all(&self.remote).await?;
+        let etablissements = RemoteRepo::etablissement::get_all(&self.remote, &self.key_manager).await?;
         
         if etablissements.is_empty() {
             info!("📥 Aucun établissement à synchroniser");
@@ -431,7 +434,7 @@ impl SyncEngine {
     pub async fn sync_licences_local_to_remote(&self) -> Result<usize> {
         info!("📤 Synchronisation licences: SQLite → PostgreSQL");
         
-        let licences = LocalRepo::licence::get_unsynced(&self.local).await?;
+        let licences = LocalRepo::licence::get_unsynced(&self.local, &self.key_manager).await?;
         
         if licences.is_empty() {
             info!("📤 Aucune licence à synchroniser");
@@ -440,14 +443,10 @@ impl SyncEngine {
 
         info!("📤 {} licences à synchroniser", licences.len());
 
-        // ✅ Utiliser une transaction
         let mut tx = self.remote.begin().await?;
 
         for licence in &licences {
-            // ✅ CORRECTION: RemoteRepo::licence::upsert n'accepte pas Executor
-            // Utiliser upsert_simple avec le pool directement
-            // OU modifier licence::upsert pour accepter Executor
-            RemoteRepo::licence::upsert_simple(&self.remote, licence).await?;
+            RemoteRepo::licence::upsert(&mut *tx, licence, &self.key_manager).await?;
             LocalRepo::licence::mark_synced(&self.local, licence.id).await?;
         }
 
@@ -458,13 +457,13 @@ impl SyncEngine {
     }
 
     // ================================================================
-    // SYNC LICENCES - Remote → Local (PostgreSQL → SQLite)
+    // SYNC LICENCES - Remote → Local (PostgreSQL → SQLite) - CORRIGÉ
     // ================================================================
 
     pub async fn sync_licences_remote_to_local(&self) -> Result<usize> {
         info!("📥 Synchronisation licences: PostgreSQL → SQLite");
         
-        let licences = RemoteRepo::licence::get_all(&self.remote).await?;
+        let licences = RemoteRepo::licence::get_all(&self.remote, &self.key_manager).await?;
         
         if licences.is_empty() {
             info!("📥 Aucune licence à synchroniser");
@@ -482,40 +481,42 @@ impl SyncEngine {
             .is_some();
 
             if !exists {
+                // ✅ INSERT avec les bons types pour les colonnes
                 sqlx::query(
                     r#"
                     INSERT INTO activation_keys (
                         id, key_text, school_name, plan, status,
-                        created_at, expires_at, uses, max_uses,
-                        hw_lock, two_fa, ip_restrict, sec_score,
+                        created_at, expires_at, uses,
+                        hw_lock, two_fa, secret_2fa, ip_restrict, auto_revoke, sec_score,
                         fingerprint, activation_method, revocations,
                         key_hash, note, created_by, id_etablissement,
                         synced, sync_date
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#
                 )
-                .bind(licence.id)
-                .bind(&licence.key_text)
-                .bind(&licence.school_name)
-                .bind(&licence.plan)
-                .bind(&licence.status)
-                .bind(&licence.created_at)
-                .bind(&licence.expires_at)
-                .bind(licence.uses)
-                .bind(licence.max_uses)
-                .bind(licence.hw_lock)
-                .bind(licence.two_fa)
-                .bind(licence.ip_restrict)
-                .bind(licence.sec_score)
-                .bind(&licence.fingerprint)
-                .bind(&licence.activation_method)
-                .bind(licence.revocations)
-                .bind(&licence.key_hash)
-                .bind(&licence.note)
-                .bind(&licence.created_by)
-                .bind(&licence.id_etablissement)
-                .bind(licence.synced)
-                .bind(&licence.sync_date)
+                .bind(licence.id)                           // i64
+                .bind(&licence.key_text)                    // String
+                .bind(&licence.school_name)                 // String
+                .bind(&licence.plan)                        // String
+                .bind(&licence.status)                      // String
+                .bind(&licence.created_at)                  // String
+                .bind(&licence.expires_at)                  // String
+                .bind(licence.uses)                         // i64 (NON CHIFFRÉ)
+                .bind(licence.hw_lock)                      // i64
+                .bind(licence.two_fa)                       // i64
+                .bind(&licence.secret_2fa)                  // Option<String>
+                .bind(licence.ip_restrict)                  // i64
+                .bind(licence.auto_revoke)                  // i64 (NON CHIFFRÉ)
+                .bind(licence.sec_score)                    // i64
+                .bind(&licence.fingerprint)                 // Option<String>
+                .bind(&licence.activation_method)           // String
+                .bind(licence.revocations)                  // i64
+                .bind(&licence.key_hash)                    // String
+                .bind(&licence.note)                        // Option<String>
+                .bind(&licence.created_by)                  // Option<String>
+                .bind(&licence.id_etablissement)            // Option<String>
+                .bind(licence.synced)                       // i64
+                .bind(&licence.sync_date)                   // Option<String>
                 .execute(&self.local)
                 .await?;
 
@@ -649,7 +650,7 @@ impl SyncEngine {
                 .bind(&updated_at)
                 .bind(&now)
                 .bind(&abonnement_id)
-                .execute(&mut *tx)  // ✅ CORRECTION
+                .execute(&mut *tx)
                 .await
             } else {
                 sqlx::query(
@@ -688,7 +689,7 @@ impl SyncEngine {
                 .bind(&updated_at)
                 .bind(1)
                 .bind(&now)
-                .execute(&mut *tx)  // ✅ CORRECTION
+                .execute(&mut *tx)
                 .await
             };
 
@@ -902,7 +903,7 @@ impl SyncEngine {
 
     pub async fn get_pending_changes(&self) -> Result<usize> {
         let licences: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM licences WHERE synced = 0"
+            "SELECT COUNT(*) FROM activation_keys WHERE synced = 0"
         )
         .fetch_one(&self.local)
         .await?;
@@ -932,6 +933,7 @@ impl Clone for SyncEngine {
         Self {
             local: self.local.clone(),
             remote: self.remote.clone(),
+            key_manager: self.key_manager.clone(),
         }
     }
 }
