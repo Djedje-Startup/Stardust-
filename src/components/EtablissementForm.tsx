@@ -1,5 +1,5 @@
 // frontend/src/components/EtablissementForm.tsx
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { FiChevronLeft, FiChevronRight, FiCheck, FiAlertCircle } from 'react-icons/fi';
 
 // ================================================================
@@ -36,6 +36,7 @@ interface EtablissementFormProps {
   onComplete: (data: EtablissementInfo) => void;
   onBack?: () => void;
   isLoading?: boolean;
+  resetKey?: number; // ✅ AJOUTÉ : pour forcer la réinitialisation
 }
 
 // ================================================================
@@ -46,11 +47,14 @@ export default function EtablissementForm({
   initialData, 
   onComplete, 
   onBack,
-  isLoading = false 
+  isLoading = false,
+  resetKey = 0 // ✅ AJOUTÉ
 }: EtablissementFormProps) {
   const [step, setStep] = useState(1);
+  
+  // ✅ CORRIGÉ : L'ID commence TOUJOURS vide, sauf si initialData fournit un ID
   const [formData, setFormData] = useState<EtablissementInfo>({
-    id_etablissement: initialData?.id_etablissement || '',
+    id_etablissement: '', // ← TOUJOURS commencer avec une chaîne vide
     nom: initialData?.nom || '',
     sigle: initialData?.sigle || '',
     numero_agrement: initialData?.numero_agrement || '',
@@ -75,6 +79,36 @@ export default function EtablissementForm({
   });
 
   const [errors, setErrors] = useState<Record<string, string>>({});
+
+  // ✅ AJOUTÉ : Réinitialiser le formulaire quand resetKey change
+  useEffect(() => {
+    setFormData({
+      id_etablissement: '',
+      nom: initialData?.nom || '',
+      sigle: initialData?.sigle || '',
+      numero_agrement: initialData?.numero_agrement || '',
+      numero_fiscal: initialData?.numero_fiscal || '',
+      registre_commerciale: initialData?.registre_commerciale || '',
+      type_etablissement: initialData?.type_etablissement || 'PRIVE',
+      statut_juridique: initialData?.statut_juridique || 'AUTRE',
+      pays: initialData?.pays || 'Côte d\'Ivoire',
+      region: initialData?.region || '',
+      ville: initialData?.ville || '',
+      commune: initialData?.commune || '',
+      quatier: initialData?.quatier || '',
+      adresse: initialData?.adresse || '',
+      code_postal: initialData?.code_postal || '',
+      telephone_principal: initialData?.telephone_principal || '',
+      telephone_secondaire: initialData?.telephone_secondaire || '',
+      email: initialData?.email || '',
+      site_web: initialData?.site_web || '',
+      annee_scolaire_debut: initialData?.annee_scolaire_debut || new Date().getFullYear().toString(),
+      annee_scolaire_fin: initialData?.annee_scolaire_fin || (new Date().getFullYear() + 1).toString(),
+      statut: initialData?.statut || 'ACTIF',
+    });
+    setStep(1);
+    setErrors({});
+  }, [resetKey, initialData]);
 
   // ================================================================
   // VALIDATION
@@ -137,9 +171,21 @@ export default function EtablissementForm({
   // HANDLERS
   // ================================================================
 
+  // ✅ CORRIGÉ : Quand le nom change, on réinitialise l'ID
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target;
-    setFormData(prev => ({ ...prev, [name]: value }));
+    
+    setFormData(prev => {
+      const newData = { ...prev, [name]: value };
+      
+      // ✅ Si le nom change, réinitialiser l'ID (c'est un nouvel établissement)
+      if (name === 'nom' && value !== prev.nom) {
+        newData.id_etablissement = '';
+      }
+      
+      return newData;
+    });
+    
     // Effacer l'erreur du champ
     if (errors[name]) {
       setErrors(prev => {
@@ -159,9 +205,27 @@ export default function EtablissementForm({
     if (step > 1) setStep(step - 1);
   };
 
+  // ✅ CORRIGÉ : Générer un ID unique avant de soumettre
   const handleSubmit = () => {
     if (validateStep3()) {
-      onComplete(formData);
+      const dataToSubmit = { ...formData };
+      
+      // ✅ Si l'ID est vide, générer un nouveau UUID
+      if (!dataToSubmit.id_etablissement) {
+        // Utiliser crypto.randomUUID() si disponible, sinon fallback
+        if (crypto.randomUUID) {
+          dataToSubmit.id_etablissement = crypto.randomUUID();
+        } else {
+          // Fallback pour les navigateurs plus anciens
+          dataToSubmit.id_etablissement = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+            const r = Math.random() * 16 | 0;
+            const v = c === 'x' ? r : (r & 0x3 | 0x8);
+            return v.toString(16);
+          });
+        }
+      }
+      
+      onComplete(dataToSubmit);
     }
   };
 
@@ -589,7 +653,9 @@ export default function EtablissementForm({
                 disabled
                 className="w-full bg-[#161b22] border border-[#21262d] p-2 text-[#484f58] text-[13px] outline-none cursor-not-allowed"
               />
-              <p className="text-[10px] text-[#484f58] mt-1">Généré automatiquement</p>
+              <p className="text-[10px] text-[#484f58] mt-1">
+                {formData.id_etablissement ? 'ID existant' : 'Nouvel ID généré à la soumission'}
+              </p>
             </div>
           </div>
         </div>

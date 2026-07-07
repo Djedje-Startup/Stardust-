@@ -1,20 +1,72 @@
-// src/commands/abonnement.rs - CORRIGÉ (avec offre_id)
+// src/commands/abonnement.rs - AVEC DÉCHIFFREMENT DU NOM DE L'ÉTABLISSEMENT
 
 use tauri::command;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use sqlx::Row;
-use log::info;
+use log::{info, error, warn};
 use uuid::Uuid;
 use chrono::Utc;
 
-use crate::models::abonnement::{Abonnement, CreateAbonnementRequest, UpdateAbonnementRequest};
+use crate::models::abonnement::{Abonnement, CreateAbonnementRequest, UpdateAbonnementRequest, AbonnementWithEtablissement};
+use crate::crypto::CryptoKeyManager;
+use crate::crypto::SmartEncryption;  // ✅ AJOUTÉ
+use crate::models::etablissement::EtablissementEncrypted;
+
+// ================================================================
+// FONCTION UTILITAIRE - Déchiffrer le nom de l'établissement
+// ================================================================
+
+/// ✅ Déchiffre le nom d'un établissement depuis la base
+async fn decrypt_etablissement_nom(
+    id_etablissement: &str,
+    pool: &SqlitePool,
+    key_manager: &CryptoKeyManager,
+) -> Result<String, String> {
+    // Récupérer l'établissement chiffré
+    let row = sqlx::query(
+        r#"
+        SELECT nom FROM Etablissement WHERE id_etablissement = ?
+        "#
+    )
+    .bind(id_etablissement)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Erreur récupération établissement: {}", e))?;
+
+    if let Some(row) = row {
+        let nom_chiffre: Vec<u8> = row.get("nom");
+        
+        if nom_chiffre.is_empty() {
+            return Ok(id_etablissement.to_string());
+        }
+        
+        // ✅ Déchiffrer le nom
+        let key = key_manager.get_current_key();
+        match SmartEncryption::decrypt_smart(&nom_chiffre, &key.key) {
+            Ok((decrypted, _)) => {
+                match String::from_utf8(decrypted) {
+                    Ok(nom) => Ok(nom),
+                    Err(e) => {
+                        warn!("⚠️ Erreur conversion UTF-8 pour l'établissement {}: {}", id_etablissement, e);
+                        Ok(id_etablissement.to_string())
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("⚠️ Erreur déchiffrement pour l'établissement {}: {}", id_etablissement, e);
+                Ok(id_etablissement.to_string())
+            }
+        }
+    } else {
+        Ok("Établissement inconnu".to_string())
+    }
+}
 
 // ================================================================
 // FONCTION UTILITAIRE - Récupérer le nom du plan depuis l'offre
 // ================================================================
 
-/// ✅ Récupère le nom du plan depuis la table des offres
 async fn get_plan_from_offre(offre_id: &str, pool: &SqlitePool) -> Result<Option<String>, String> {
     let row = sqlx::query(
         r#"
@@ -35,78 +87,196 @@ async fn get_plan_from_offre(offre_id: &str, pool: &SqlitePool) -> Result<Option
 }
 
 // ================================================================
-// FONCTION UTILITAIRE - Capitaliser le plan (fallback)
-// ================================================================
-
-/// ✅ Capitalise un nom de plan (fallback si l'offre n'existe pas)
-fn capitalize_plan_fallback(plan: &str) -> String {
-    let binding = plan.to_lowercase();
-    let mut chars = binding.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-    }
-}
-
-// ================================================================
 // COMMANDES
 // ================================================================
 
+/// ✅ Récupère tous les abonnements AVEC le nom de l'établissement déchiffré
 #[command]
 pub async fn get_all_abonnements(
     pool: tauri::State<'_, SqlitePool>,
+    key_manager: tauri::State<'_, CryptoKeyManager>,
 ) -> Result<Value, String> {
-    info!("📋 Récupérer tous les abonnements");
+    info!("📋 Récupérer tous les abonnements avec noms d'établissements");
     
-    let abonnements = sqlx::query_as::<_, Abonnement>(
+    // ✅ Récupérer les abonnements avec l'ID de l'établissement
+    let rows = sqlx::query(
         r#"
         SELECT 
-            abonnement_id, id_etablissement, licence_id, offre_id,
-            plan, duree, montant_original, montant_remise, montant_final,
-            devise, date_debut, date_debut_periode, date_fin_periode,
-            date_prochain_paiement, date_fin, date_annulation,
-            statut, statut_renouvellement, renouvellement_auto,
-            metadata, synced, sync_date, created_at, updated_at
-        FROM abonnements
-        ORDER BY created_at DESC
+            a.abonnement_id,
+            a.id_etablissement,
+            a.licence_id,
+            a.offre_id,
+            a.plan,
+            a.duree,
+            a.montant_original,
+            a.montant_remise,
+            a.montant_final,
+            a.devise,
+            a.date_debut,
+            a.date_prochain_paiement,
+            a.date_fin,
+            a.date_annulation,
+            a.date_debut_periode,
+            a.date_fin_periode,
+            a.statut_renouvellement,
+            a.statut,
+            a.renouvellement_auto,
+            a.metadata,
+            a.synced,
+            a.sync_date,
+            a.created_at,
+            a.updated_at
+        FROM abonnements a
+        ORDER BY a.created_at DESC
         "#
     )
     .fetch_all(&*pool)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        error!("❌ Erreur SQL: {}", e);
+        e.to_string()
+    })?;
 
+    if rows.is_empty() {
+        return Ok(json!({
+            "success": true,
+            "data": []
+        }));
+    }
+
+    // ✅ Pour chaque abonnement, déchiffrer le nom de l'établissement
+    let mut abonnements = Vec::new();
+    for row in rows {
+        let id_etablissement: String = row.get("id_etablissement");
+        
+        // ✅ Déchiffrer le nom de l'établissement
+        let nom_etablissement = decrypt_etablissement_nom(
+            &id_etablissement,
+            &pool,
+            &key_manager
+        ).await?;
+
+        // ✅ Construire l'objet avec le nom déchiffré
+        abonnements.push(AbonnementWithEtablissement {
+            abonnement_id: row.get("abonnement_id"),
+            id_etablissement: id_etablissement,
+            nom_etablissement: nom_etablissement,  // ✅ NOM DÉCHIFFRÉ
+            licence_id: row.get("licence_id"),
+            offre_id: row.get("offre_id"),
+            plan: row.get("plan"),
+            duree: row.get("duree"),
+            montant_original: row.get("montant_original"),
+            montant_remise: row.get("montant_remise"),
+            montant_final: row.get("montant_final"),
+            devise: row.get("devise"),
+            date_debut: row.get("date_debut"),
+            date_prochain_paiement: row.get("date_prochain_paiement"),
+            date_fin: row.get("date_fin"),
+            date_annulation: row.get("date_annulation"),
+            date_debut_periode: row.get("date_debut_periode"),
+            date_fin_periode: row.get("date_fin_periode"),
+            statut_renouvellement: row.get("statut_renouvellement"),
+            statut: row.get("statut"),
+            renouvellement_auto: row.get("renouvellement_auto"),
+            metadata: row.get("metadata"),
+            synced: row.get("synced"),
+            sync_date: row.get("sync_date"),
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+        });
+    }
+
+    info!("✅ {} abonnements récupérés", abonnements.len());
+    
     Ok(json!({
         "success": true,
         "data": abonnements
     }))
 }
 
+/// ✅ Récupère un abonnement par son ID AVEC le nom de l'établissement déchiffré
 #[command]
 pub async fn get_abonnement_by_id(
     abonnement_id: String,
     pool: tauri::State<'_, SqlitePool>,
+    key_manager: tauri::State<'_, CryptoKeyManager>,
 ) -> Result<Value, String> {
     info!("🔍 Récupérer abonnement: {}", abonnement_id);
     
-    let abonnement = sqlx::query_as::<_, Abonnement>(
+    let row = sqlx::query(
         r#"
         SELECT 
-            abonnement_id, id_etablissement, licence_id, offre_id,
-            plan, duree, montant_original, montant_remise, montant_final,
-            devise, date_debut, date_debut_periode, date_fin_periode,
-            date_prochain_paiement, date_fin, date_annulation,
-            statut, statut_renouvellement, renouvellement_auto,
-            metadata, synced, sync_date, created_at, updated_at
-        FROM abonnements
-        WHERE abonnement_id = ?
+            a.abonnement_id,
+            a.id_etablissement,
+            a.licence_id,
+            a.offre_id,
+            a.plan,
+            a.duree,
+            a.montant_original,
+            a.montant_remise,
+            a.montant_final,
+            a.devise,
+            a.date_debut,
+            a.date_prochain_paiement,
+            a.date_fin,
+            a.date_annulation,
+            a.date_debut_periode,
+            a.date_fin_periode,
+            a.statut_renouvellement,
+            a.statut,
+            a.renouvellement_auto,
+            a.metadata,
+            a.synced,
+            a.sync_date,
+            a.created_at,
+            a.updated_at
+        FROM abonnements a
+        WHERE a.abonnement_id = ?
         "#
     )
-    .bind(abonnement_id)
+    .bind(&abonnement_id)
     .fetch_optional(&*pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    if let Some(abonnement) = abonnement {
+    if let Some(row) = row {
+        let id_etablissement: String = row.get("id_etablissement");
+        
+        // ✅ Déchiffrer le nom
+        let nom_etablissement = decrypt_etablissement_nom(
+            &id_etablissement,
+            &pool,
+            &key_manager
+        ).await?;
+
+        let abonnement = AbonnementWithEtablissement {
+            abonnement_id: row.get("abonnement_id"),
+            id_etablissement,
+            nom_etablissement,  // ✅ NOM DÉCHIFFRÉ
+            licence_id: row.get("licence_id"),
+            offre_id: row.get("offre_id"),
+            plan: row.get("plan"),
+            duree: row.get("duree"),
+            montant_original: row.get("montant_original"),
+            montant_remise: row.get("montant_remise"),
+            montant_final: row.get("montant_final"),
+            devise: row.get("devise"),
+            date_debut: row.get("date_debut"),
+            date_prochain_paiement: row.get("date_prochain_paiement"),
+            date_fin: row.get("date_fin"),
+            date_annulation: row.get("date_annulation"),
+            date_debut_periode: row.get("date_debut_periode"),
+            date_fin_periode: row.get("date_fin_periode"),
+            statut_renouvellement: row.get("statut_renouvellement"),
+            statut: row.get("statut"),
+            renouvellement_auto: row.get("renouvellement_auto"),
+            metadata: row.get("metadata"),
+            synced: row.get("synced"),
+            sync_date: row.get("sync_date"),
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+        };
+        
         Ok(json!({
             "success": true,
             "data": abonnement
@@ -125,7 +295,7 @@ pub async fn create_abonnement(
     request: CreateAbonnementRequest,
     pool: tauri::State<'_, SqlitePool>,
 ) -> Result<Value, String> {
-    info!("🆕 Créer abonnement");
+    info!("🆕 Créer abonnement pour établissement: {}", request.id_etablissement);
     
     // ✅ Récupérer le vrai nom du plan depuis l'offre
     let plan_name = if let Some(offre_id) = &request.offre_id {
@@ -184,6 +354,8 @@ pub async fn create_abonnement(
     .await
     .map_err(|e| e.to_string())?;
 
+    info!("✅ Abonnement créé: {}", abonnement_id);
+    
     Ok(json!({
         "success": true,
         "message": "Abonnement créé",
@@ -356,7 +528,7 @@ pub async fn get_abonnement_stats(
     let row = sqlx::query(&query)
         .fetch_one(&*pool)
         .await
-        .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?;
     
     let total: i64 = row.get("total");
     let actif: Option<i64> = row.get("actif");

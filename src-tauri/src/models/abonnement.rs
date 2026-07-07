@@ -1,15 +1,17 @@
-// src/models/abonnement.rs - CORRIGÉ
+// src/models/abonnement.rs - AVEC DÉCHIFFREMENT DU NOM DE L'ÉTABLISSEMENT
 
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use chrono::{DateTime, Utc};
+use crate::crypto::{SmartEncryption, DataSensitivity};
+use anyhow::Result;
 
-// ✅ IMPORTANT : Ne plus utiliser uuid::Uuid pour les champs TEXT en SQLite
-// On utilise String pour la compatibilité SQLite/PostgreSQL
+// ================================================================
+// MODÈLE PRINCIPAL - Pour la base de données
+// ================================================================
 
 #[derive(Debug, Serialize, Deserialize, Clone, FromRow)]
 pub struct Abonnement {
-    // ✅ Tous les IDs sont des String (compatibles SQLite TEXT et PostgreSQL TEXT/UUID)
     pub abonnement_id: String,
     pub id_etablissement: String,
     pub licence_id: String,
@@ -36,11 +38,43 @@ pub struct Abonnement {
     pub updated_at: DateTime<Utc>,
 }
 
+// ================================================================
+// TYPE POUR LE FRONTEND - Avec le nom de l'établissement déchiffré
+// ================================================================
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AbonnementWithEtablissement {
+    pub abonnement_id: String,
+    pub id_etablissement: String,
+    pub nom_etablissement: String,  // ✅ Nom déchiffré
+    pub licence_id: String,
+    pub offre_id: Option<String>,
+    pub plan: String,
+    pub duree: String,
+    pub montant_original: i32,
+    pub montant_remise: i32,
+    pub montant_final: i32,
+    pub devise: String,
+    pub date_debut: String,
+    pub date_prochain_paiement: Option<String>,
+    pub date_fin: Option<String>,
+    pub date_annulation: Option<String>,
+    pub date_debut_periode: Option<String>,
+    pub date_fin_periode: Option<String>,
+    pub statut_renouvellement: String,
+    pub statut: String,
+    pub renouvellement_auto: bool,
+    pub metadata: Option<serde_json::Value>,
+    pub synced: i32,
+    pub sync_date: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 impl Default for Abonnement {
     fn default() -> Self {
         let now = Utc::now();
         Self {
-            // ✅ Génération d'un ID au format UUID en String
             abonnement_id: uuid::Uuid::new_v4().to_string(),
             id_etablissement: uuid::Uuid::new_v4().to_string(),
             licence_id: uuid::Uuid::new_v4().to_string(),
@@ -70,7 +104,7 @@ impl Default for Abonnement {
 }
 
 // ================================================================
-// REQUÊTES - Les IDs restent en String pour la compatibilité
+// REQUÊTES
 // ================================================================
 
 #[derive(Debug, Deserialize)]
@@ -101,7 +135,7 @@ pub struct UpdateAbonnementRequest {
 }
 
 // ================================================================
-// FONCTIONS UTILITAIRES POUR LA CONVERSION
+// FONCTIONS UTILITAIRES
 // ================================================================
 
 pub fn generate_uuid() -> String {

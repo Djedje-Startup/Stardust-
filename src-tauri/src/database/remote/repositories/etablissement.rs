@@ -1,4 +1,4 @@
-// src/database/remote/repositories/etablissement.rs - AVEC CHIFFREMENT (CORRIGÉ)
+// src/database/remote/repositories/etablissement.rs - CORRIGÉ POUR LES TYPES MIXTES
 
 use sqlx::{PgPool, Row, Executor, Postgres};
 use crate::models::etablissement::{Etablissement, EtablissementEncrypted};
@@ -6,13 +6,80 @@ use crate::crypto::CryptoKeyManager;
 use anyhow::Result;
 use log::{info, error, warn};
 use uuid::Uuid;
+use crate::crypto::SmartEncryption;
+
+// ================================================================
+// FONCTION HELPER - Déchiffrer une colonne BYTEA ou utiliser TEXT directement
+// ================================================================
+
+/// ✅ Essaye de déchiffrer une colonne BYTEA, ou utilise TEXT directement
+fn decrypt_or_use_text(row: &sqlx::postgres::PgRow, column: &str, key: &[u8]) -> String {
+    // ✅ Essayer de lire comme BYTEA (Vec<u8>) - données chiffrées
+    if let Ok(data) = row.try_get::<Vec<u8>, _>(column) {
+        // Essayer de déchiffrer
+        match SmartEncryption::decrypt_smart(&data, key) {
+            Ok((decrypted, _)) => {
+                return String::from_utf8(decrypted).unwrap_or_default();
+            }
+            Err(e) => {
+                warn!("⚠️ Erreur déchiffrement colonne {}: {}, utilisation brute", column, e);
+                return String::from_utf8(data).unwrap_or_default();
+            }
+        }
+    }
+    
+    // ✅ Sinon, lire comme TEXT (String) - données en clair
+    if let Ok(text) = row.try_get::<String, _>(column) {
+        // Essayer de déchiffrer (au cas où le texte serait du JSON chiffré)
+        match SmartEncryption::decrypt_smart(text.as_bytes(), key) {
+            Ok((decrypted, _)) => {
+                return String::from_utf8(decrypted).unwrap_or(text);
+            }
+            Err(_) => {
+                return text;
+            }
+        }
+    }
+    
+    String::new()
+}
+
+/// ✅ Fonction helper pour les colonnes Option
+fn decrypt_or_use_text_option(row: &sqlx::postgres::PgRow, column: &str, key: &[u8]) -> Option<String> {
+    // Essayer de lire comme BYTEA Option
+    if let Ok(Some(data)) = row.try_get::<Option<Vec<u8>>, _>(column) {
+        match SmartEncryption::decrypt_smart(&data, key) {
+            Ok((decrypted, _)) => {
+                return Some(String::from_utf8(decrypted).unwrap_or_default());
+            }
+            Err(e) => {
+                warn!("⚠️ Erreur déchiffrement colonne {}: {}", column, e);
+                return Some(String::from_utf8(data).unwrap_or_default());
+            }
+        }
+    }
+    
+    // Sinon, lire comme TEXT Option
+    if let Ok(Some(text)) = row.try_get::<Option<String>, _>(column) {
+        // Essayer de déchiffrer
+        match SmartEncryption::decrypt_smart(text.as_bytes(), key) {
+            Ok((decrypted, _)) => {
+                return Some(String::from_utf8(decrypted).unwrap_or(text));
+            }
+            Err(_) => {
+                return Some(text);
+            }
+        }
+    }
+    
+    None
+}
 
 // ================================================================
 // GET - Récupération des établissements (AVEC DÉCHIFFREMENT)
 // ================================================================
 
-/// ✅ Récupère tous les établissements depuis PostgreSQL (AVEC DÉCHIFFREMENT)
-/// ✅ CORRIGÉ: Convertit UUID → String, TIMESTAMPTZ → String et déchiffre
+/// ✅ Récupère tous les établissements depuis PostgreSQL
 pub async fn get_all(
     pool: &PgPool,
     key_manager: &CryptoKeyManager,
@@ -20,7 +87,8 @@ pub async fn get_all(
     let rows = sqlx::query(
         r#"
         SELECT 
-            id_etablissement, nom, sigle, numero_agrement, numero_fiscal,
+            id_etablissement::TEXT as id_etablissement,
+            nom, sigle, numero_agrement, numero_fiscal,
             registre_commerciale, type_etablissement, statut_juridique,
             pays, region, ville, commune, quartier, adresse, code_postal,
             telephone_principal, telephone_secondaire, email, site_web,
@@ -37,68 +105,73 @@ pub async fn get_all(
     let mut etablissements = Vec::new();
 
     for row in rows {
-        // ✅ Lire les données chiffrées comme Vec<u8> (BYTEA)
-        let encrypted = EtablissementEncrypted {
-            id_etablissement: row.get("id_etablissement"),
-            nom: row.get("nom"),                    // ✅ Vec<u8> (BYTEA)
-            sigle: row.get("sigle"),                // ✅ Option<Vec<u8>> (BYTEA)
-            numero_agrement: row.get("numero_agrement"), // ✅ Vec<u8> (BYTEA)
-            numero_fiscal: row.get("numero_fiscal"), // ✅ Vec<u8> (BYTEA)
-            registre_commerciale: row.get("registre_commerciale"), // ✅ Option<Vec<u8>> (BYTEA)
-            type_etablissement: row.get("type_etablissement"), // ✅ Vec<u8> (BYTEA)
-            statut_juridique: row.get("statut_juridique"), // ✅ Vec<u8> (BYTEA)
-            pays: row.get("pays"),                  // ✅ Vec<u8> (BYTEA)
-            region: row.get("region"),              // ✅ Vec<u8> (BYTEA)
-            ville: row.get("ville"),                // ✅ Vec<u8> (BYTEA)
-            commune: row.get("commune"),            // ✅ Option<Vec<u8>> (BYTEA)
-            quartier: row.get("quartier"),          // ✅ Option<Vec<u8>> (BYTEA)
-            adresse: row.get("adresse"),            // ✅ Vec<u8> (BYTEA)
-            code_postal: row.get("code_postal"),    // ✅ Option<Vec<u8>> (BYTEA)
-            telephone_principal: row.get("telephone_principal"), // ✅ Vec<u8> (BYTEA)
-            telephone_secondaire: row.get("telephone_secondaire"), // ✅ Option<Vec<u8>> (BYTEA)
-            email: row.get("email"),                // ✅ Option<Vec<u8>> (BYTEA)
-            site_web: row.get("site_web"),          // ✅ Option<Vec<u8>> (BYTEA)
-            annee_scolaire_debut: row.get("annee_scolaire_debut"), // ✅ Vec<u8> (BYTEA)
-            annee_scolaire_fin: row.get("annee_scolaire_fin"), // ✅ Vec<u8> (BYTEA)
-            statut: row.get("statut"),              // ✅ Vec<u8> (BYTEA)
-            date_creation: row.get("date_creation"), // ✅ Vec<u8> (BYTEA)
-            date_modification: row.get("date_modification"), // ✅ Option<Vec<u8>> (BYTEA)
-            synced: row.get("synced"),
-            sync_date: row.get("sync_date"),
-        };
+        // ✅ Lire l'ID comme String (CAST déjà fait)
+        let id_etablissement: String = row.get("id_etablissement");
+        
+        // ✅ Déchiffrer chaque colonne (BYTEA ou TEXT)
+        let nom = decrypt_or_use_text(&row, "nom", &key.key);
+        let sigle = decrypt_or_use_text_option(&row, "sigle", &key.key);
+        let numero_agrement = decrypt_or_use_text(&row, "numero_agrement", &key.key);
+        let numero_fiscal = decrypt_or_use_text(&row, "numero_fiscal", &key.key);
+        let registre_commerciale = decrypt_or_use_text_option(&row, "registre_commerciale", &key.key);
+        let type_etablissement = decrypt_or_use_text(&row, "type_etablissement", &key.key);
+        let statut_juridique = decrypt_or_use_text(&row, "statut_juridique", &key.key);
+        let pays = decrypt_or_use_text(&row, "pays", &key.key);
+        let region = decrypt_or_use_text(&row, "region", &key.key);
+        let ville = decrypt_or_use_text(&row, "ville", &key.key);
+        let commune = decrypt_or_use_text_option(&row, "commune", &key.key);
+        let quartier = decrypt_or_use_text_option(&row, "quartier", &key.key);
+        let adresse = decrypt_or_use_text(&row, "adresse", &key.key);
+        let code_postal = decrypt_or_use_text_option(&row, "code_postal", &key.key);
+        let telephone_principal = decrypt_or_use_text(&row, "telephone_principal", &key.key);
+        let telephone_secondaire = decrypt_or_use_text_option(&row, "telephone_secondaire", &key.key);
+        let email = decrypt_or_use_text_option(&row, "email", &key.key);
+        let site_web = decrypt_or_use_text_option(&row, "site_web", &key.key);
+        let annee_scolaire_debut = decrypt_or_use_text(&row, "annee_scolaire_debut", &key.key);
+        let annee_scolaire_fin = decrypt_or_use_text(&row, "annee_scolaire_fin", &key.key);
+        let statut = decrypt_or_use_text(&row, "statut", &key.key);
+        let date_creation = decrypt_or_use_text(&row, "date_creation", &key.key);
+        let date_modification = decrypt_or_use_text_option(&row, "date_modification", &key.key);
+        let synced: i32 = row.get("synced");
+        let sync_date: Option<String> = row.get("sync_date");
 
-        // ✅ Déchiffrer
-        match encrypted.decrypt(&key.key) {
-            Ok(mut etab) => {
-                // ✅ Convertir l'ID PostgreSQL (UUID) en String
-                let id_uuid: Uuid = row.get("id_etablissement");
-                etab.id_etablissement = id_uuid.to_string();
-                
-                // ✅ Convertir les dates TIMESTAMPTZ en String
-                let date_creation: chrono::DateTime<chrono::Utc> = row.get("date_creation");
-                etab.date_creation = date_creation.to_rfc3339();
-                
-                let date_modification: Option<chrono::DateTime<chrono::Utc>> = row.get("date_modification");
-                etab.date_modification = date_modification.map(|d| d.to_rfc3339());
-                
-                let sync_date: Option<chrono::DateTime<chrono::Utc>> = row.get("sync_date");
-                etab.sync_date = sync_date.map(|d| d.to_rfc3339());
-                
-                etablissements.push(etab);
-            }
-            Err(e) => {
-                let id: String = row.get("id_etablissement");
-                warn!("⚠️ Erreur déchiffrement établissement {}: {}", id, e);
-            }
-        }
+        let etab = Etablissement {
+            id_etablissement,
+            nom,
+            sigle,
+            numero_agrement,
+            numero_fiscal,
+            registre_commerciale,
+            type_etablissement,
+            statut_juridique,
+            pays,
+            region,
+            ville,
+            commune,
+            quartier,
+            adresse,
+            code_postal,
+            telephone_principal,
+            telephone_secondaire,
+            email,
+            site_web,
+            annee_scolaire_debut,
+            annee_scolaire_fin,
+            statut,
+            date_creation,
+            date_modification,
+            synced: synced as i64,
+            sync_date,
+        };
+        
+        etablissements.push(etab);
     }
 
     info!("📥 {} établissements récupérés depuis PostgreSQL", etablissements.len());
     Ok(etablissements)
 }
 
-/// ✅ Récupère un établissement par son ID (AVEC DÉCHIFFREMENT)
-/// ✅ CORRIGÉ: Convertit UUID → String, TIMESTAMPTZ → String et déchiffre
+/// ✅ Récupère un établissement par son ID
 pub async fn get_by_id(
     pool: &PgPool,
     id: &str,
@@ -107,7 +180,8 @@ pub async fn get_by_id(
     let row = sqlx::query(
         r#"
         SELECT 
-            id_etablissement, nom, sigle, numero_agrement, numero_fiscal,
+            id_etablissement::TEXT as id_etablissement,
+            nom, sigle, numero_agrement, numero_fiscal,
             registre_commerciale, type_etablissement, statut_juridique,
             pays, region, ville, commune, quartier, adresse, code_postal,
             telephone_principal, telephone_secondaire, email, site_web,
@@ -123,60 +197,65 @@ pub async fn get_by_id(
 
     if let Some(row) = row {
         let key = key_manager.get_current_key();
-        // ✅ Lire les données chiffrées comme Vec<u8> (BYTEA)
-        let encrypted = EtablissementEncrypted {
-            id_etablissement: row.get("id_etablissement"),
-            nom: row.get("nom"),                    // ✅ Vec<u8> (BYTEA)
-            sigle: row.get("sigle"),                // ✅ Option<Vec<u8>> (BYTEA)
-            numero_agrement: row.get("numero_agrement"), // ✅ Vec<u8> (BYTEA)
-            numero_fiscal: row.get("numero_fiscal"), // ✅ Vec<u8> (BYTEA)
-            registre_commerciale: row.get("registre_commerciale"), // ✅ Option<Vec<u8>> (BYTEA)
-            type_etablissement: row.get("type_etablissement"), // ✅ Vec<u8> (BYTEA)
-            statut_juridique: row.get("statut_juridique"), // ✅ Vec<u8> (BYTEA)
-            pays: row.get("pays"),                  // ✅ Vec<u8> (BYTEA)
-            region: row.get("region"),              // ✅ Vec<u8> (BYTEA)
-            ville: row.get("ville"),                // ✅ Vec<u8> (BYTEA)
-            commune: row.get("commune"),            // ✅ Option<Vec<u8>> (BYTEA)
-            quartier: row.get("quartier"),          // ✅ Option<Vec<u8>> (BYTEA)
-            adresse: row.get("adresse"),            // ✅ Vec<u8> (BYTEA)
-            code_postal: row.get("code_postal"),    // ✅ Option<Vec<u8>> (BYTEA)
-            telephone_principal: row.get("telephone_principal"), // ✅ Vec<u8> (BYTEA)
-            telephone_secondaire: row.get("telephone_secondaire"), // ✅ Option<Vec<u8>> (BYTEA)
-            email: row.get("email"),                // ✅ Option<Vec<u8>> (BYTEA)
-            site_web: row.get("site_web"),          // ✅ Option<Vec<u8>> (BYTEA)
-            annee_scolaire_debut: row.get("annee_scolaire_debut"), // ✅ Vec<u8> (BYTEA)
-            annee_scolaire_fin: row.get("annee_scolaire_fin"), // ✅ Vec<u8> (BYTEA)
-            statut: row.get("statut"),              // ✅ Vec<u8> (BYTEA)
-            date_creation: row.get("date_creation"), // ✅ Vec<u8> (BYTEA)
-            date_modification: row.get("date_modification"), // ✅ Option<Vec<u8>> (BYTEA)
-            synced: row.get("synced"),
-            sync_date: row.get("sync_date"),
-        };
+        let id_etablissement: String = row.get("id_etablissement");
+        
+        // ✅ Déchiffrer chaque colonne
+        let nom = decrypt_or_use_text(&row, "nom", &key.key);
+        let sigle = decrypt_or_use_text_option(&row, "sigle", &key.key);
+        let numero_agrement = decrypt_or_use_text(&row, "numero_agrement", &key.key);
+        let numero_fiscal = decrypt_or_use_text(&row, "numero_fiscal", &key.key);
+        let registre_commerciale = decrypt_or_use_text_option(&row, "registre_commerciale", &key.key);
+        let type_etablissement = decrypt_or_use_text(&row, "type_etablissement", &key.key);
+        let statut_juridique = decrypt_or_use_text(&row, "statut_juridique", &key.key);
+        let pays = decrypt_or_use_text(&row, "pays", &key.key);
+        let region = decrypt_or_use_text(&row, "region", &key.key);
+        let ville = decrypt_or_use_text(&row, "ville", &key.key);
+        let commune = decrypt_or_use_text_option(&row, "commune", &key.key);
+        let quartier = decrypt_or_use_text_option(&row, "quartier", &key.key);
+        let adresse = decrypt_or_use_text(&row, "adresse", &key.key);
+        let code_postal = decrypt_or_use_text_option(&row, "code_postal", &key.key);
+        let telephone_principal = decrypt_or_use_text(&row, "telephone_principal", &key.key);
+        let telephone_secondaire = decrypt_or_use_text_option(&row, "telephone_secondaire", &key.key);
+        let email = decrypt_or_use_text_option(&row, "email", &key.key);
+        let site_web = decrypt_or_use_text_option(&row, "site_web", &key.key);
+        let annee_scolaire_debut = decrypt_or_use_text(&row, "annee_scolaire_debut", &key.key);
+        let annee_scolaire_fin = decrypt_or_use_text(&row, "annee_scolaire_fin", &key.key);
+        let statut = decrypt_or_use_text(&row, "statut", &key.key);
+        let date_creation = decrypt_or_use_text(&row, "date_creation", &key.key);
+        let date_modification = decrypt_or_use_text_option(&row, "date_modification", &key.key);
+        let synced: i32 = row.get("synced");
+        let sync_date: Option<String> = row.get("sync_date");
 
-        // ✅ Déchiffrer
-        match encrypted.decrypt(&key.key) {
-            Ok(mut etab) => {
-                // ✅ Convertir l'ID PostgreSQL (UUID) en String
-                let id_uuid: Uuid = row.get("id_etablissement");
-                etab.id_etablissement = id_uuid.to_string();
-                
-                // ✅ Convertir les dates TIMESTAMPTZ en String
-                let date_creation: chrono::DateTime<chrono::Utc> = row.get("date_creation");
-                etab.date_creation = date_creation.to_rfc3339();
-                
-                let date_modification: Option<chrono::DateTime<chrono::Utc>> = row.get("date_modification");
-                etab.date_modification = date_modification.map(|d| d.to_rfc3339());
-                
-                let sync_date: Option<chrono::DateTime<chrono::Utc>> = row.get("sync_date");
-                etab.sync_date = sync_date.map(|d| d.to_rfc3339());
-                
-                Ok(Some(etab))
-            }
-            Err(e) => {
-                warn!("⚠️ Erreur déchiffrement établissement {}: {}", id, e);
-                Ok(None)
-            }
-        }
+        let etab = Etablissement {
+            id_etablissement,
+            nom,
+            sigle,
+            numero_agrement,
+            numero_fiscal,
+            registre_commerciale,
+            type_etablissement,
+            statut_juridique,
+            pays,
+            region,
+            ville,
+            commune,
+            quartier,
+            adresse,
+            code_postal,
+            telephone_principal,
+            telephone_secondaire,
+            email,
+            site_web,
+            annee_scolaire_debut,
+            annee_scolaire_fin,
+            statut,
+            date_creation,
+            date_modification,
+            synced: synced as i64,
+            sync_date,
+        };
+        
+        Ok(Some(etab))
     } else {
         Ok(None)
     }
@@ -187,7 +266,6 @@ pub async fn get_by_id(
 // ================================================================
 
 /// ✅ Insère ou met à jour un établissement dans PostgreSQL (AVEC CHIFFREMENT)
-/// ✅ CORRIGÉ: Convertit l'ID en UUID, dates en TIMESTAMPTZ et chiffre
 pub async fn upsert<'a, E>(
     executor: E,
     etab: &Etablissement,
@@ -196,7 +274,6 @@ pub async fn upsert<'a, E>(
 where
     E: Executor<'a, Database = Postgres>,
 {
-    // ✅ Convertir l'ID en UUID
     let id_uuid = match Uuid::parse_str(&etab.id_etablissement) {
         Ok(uuid) => uuid,
         Err(_) => {
@@ -206,7 +283,6 @@ where
         }
     };
     
-    // ✅ Convertir les dates en TIMESTAMPTZ
     let created_at = chrono::DateTime::parse_from_rfc3339(&etab.date_creation)
         .map(|dt| dt.with_timezone(&chrono::Utc))
         .unwrap_or_else(|_| chrono::Utc::now());
@@ -219,7 +295,6 @@ where
         .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
         .map(|dt| dt.with_timezone(&chrono::Utc));
     
-    // ✅ Chiffrer avant insertion
     let key = key_manager.get_current_key();
     let encrypted = etab.encrypt(&key.key)?;
     
@@ -262,7 +337,7 @@ where
             sync_date = EXCLUDED.sync_date
         "#
     )
-    .bind(id_uuid)  // ✅ UUID
+    .bind(id_uuid)
     .bind(&encrypted.nom)
     .bind(&encrypted.sigle)
     .bind(&encrypted.numero_agrement)
@@ -284,10 +359,10 @@ where
     .bind(&encrypted.annee_scolaire_debut)
     .bind(&encrypted.annee_scolaire_fin)
     .bind(&encrypted.statut)
-    .bind(created_at)  // ✅ TIMESTAMPTZ
-    .bind(updated_at)  // ✅ TIMESTAMPTZ
-    .bind(1)  // synced
-    .bind(sync_date)   // ✅ TIMESTAMPTZ
+    .bind(created_at)
+    .bind(updated_at)
+    .bind(1)
+    .bind(sync_date)
     .execute(executor)
     .await;
 
@@ -349,11 +424,10 @@ pub async fn upsert_batch(
 }
 
 // ================================================================
-// GET - Récupération des établissements modifiés (AVEC DÉCHIFFREMENT)
+// GET - Récupération des établissements modifiés
 // ================================================================
 
-/// ✅ Récupère les établissements modifiés depuis une date (AVEC DÉCHIFFREMENT)
-/// ✅ CORRIGÉ: Convertit UUID → String, TIMESTAMPTZ → String et déchiffre
+/// ✅ Récupère les établissements modifiés depuis une date
 pub async fn get_updated_since(
     pool: &PgPool,
     since: &str,
@@ -362,7 +436,8 @@ pub async fn get_updated_since(
     let rows = sqlx::query(
         r#"
         SELECT 
-            id_etablissement, nom, sigle, numero_agrement, numero_fiscal,
+            id_etablissement::TEXT as id_etablissement,
+            nom, sigle, numero_agrement, numero_fiscal,
             registre_commerciale, type_etablissement, statut_juridique,
             pays, region, ville, commune, quartier, adresse, code_postal,
             telephone_principal, telephone_secondaire, email, site_web,
@@ -381,57 +456,65 @@ pub async fn get_updated_since(
     let mut etablissements = Vec::new();
 
     for row in rows {
-        // ✅ Lire les données chiffrées comme Vec<u8> (BYTEA)
-        let encrypted = EtablissementEncrypted {
-            id_etablissement: row.get("id_etablissement"),
-            nom: row.get("nom"),                    // ✅ Vec<u8> (BYTEA)
-            sigle: row.get("sigle"),                // ✅ Option<Vec<u8>> (BYTEA)
-            numero_agrement: row.get("numero_agrement"), // ✅ Vec<u8> (BYTEA)
-            numero_fiscal: row.get("numero_fiscal"), // ✅ Vec<u8> (BYTEA)
-            registre_commerciale: row.get("registre_commerciale"), // ✅ Option<Vec<u8>> (BYTEA)
-            type_etablissement: row.get("type_etablissement"), // ✅ Vec<u8> (BYTEA)
-            statut_juridique: row.get("statut_juridique"), // ✅ Vec<u8> (BYTEA)
-            pays: row.get("pays"),                  // ✅ Vec<u8> (BYTEA)
-            region: row.get("region"),              // ✅ Vec<u8> (BYTEA)
-            ville: row.get("ville"),                // ✅ Vec<u8> (BYTEA)
-            commune: row.get("commune"),            // ✅ Option<Vec<u8>> (BYTEA)
-            quartier: row.get("quartier"),          // ✅ Option<Vec<u8>> (BYTEA)
-            adresse: row.get("adresse"),            // ✅ Vec<u8> (BYTEA)
-            code_postal: row.get("code_postal"),    // ✅ Option<Vec<u8>> (BYTEA)
-            telephone_principal: row.get("telephone_principal"), // ✅ Vec<u8> (BYTEA)
-            telephone_secondaire: row.get("telephone_secondaire"), // ✅ Option<Vec<u8>> (BYTEA)
-            email: row.get("email"),                // ✅ Option<Vec<u8>> (BYTEA)
-            site_web: row.get("site_web"),          // ✅ Option<Vec<u8>> (BYTEA)
-            annee_scolaire_debut: row.get("annee_scolaire_debut"), // ✅ Vec<u8> (BYTEA)
-            annee_scolaire_fin: row.get("annee_scolaire_fin"), // ✅ Vec<u8> (BYTEA)
-            statut: row.get("statut"),              // ✅ Vec<u8> (BYTEA)
-            date_creation: row.get("date_creation"), // ✅ Vec<u8> (BYTEA)
-            date_modification: row.get("date_modification"), // ✅ Option<Vec<u8>> (BYTEA)
-            synced: row.get("synced"),
-            sync_date: row.get("sync_date"),
-        };
+        let id_etablissement: String = row.get("id_etablissement");
+        
+        // ✅ Déchiffrer chaque colonne
+        let nom = decrypt_or_use_text(&row, "nom", &key.key);
+        let sigle = decrypt_or_use_text_option(&row, "sigle", &key.key);
+        let numero_agrement = decrypt_or_use_text(&row, "numero_agrement", &key.key);
+        let numero_fiscal = decrypt_or_use_text(&row, "numero_fiscal", &key.key);
+        let registre_commerciale = decrypt_or_use_text_option(&row, "registre_commerciale", &key.key);
+        let type_etablissement = decrypt_or_use_text(&row, "type_etablissement", &key.key);
+        let statut_juridique = decrypt_or_use_text(&row, "statut_juridique", &key.key);
+        let pays = decrypt_or_use_text(&row, "pays", &key.key);
+        let region = decrypt_or_use_text(&row, "region", &key.key);
+        let ville = decrypt_or_use_text(&row, "ville", &key.key);
+        let commune = decrypt_or_use_text_option(&row, "commune", &key.key);
+        let quartier = decrypt_or_use_text_option(&row, "quartier", &key.key);
+        let adresse = decrypt_or_use_text(&row, "adresse", &key.key);
+        let code_postal = decrypt_or_use_text_option(&row, "code_postal", &key.key);
+        let telephone_principal = decrypt_or_use_text(&row, "telephone_principal", &key.key);
+        let telephone_secondaire = decrypt_or_use_text_option(&row, "telephone_secondaire", &key.key);
+        let email = decrypt_or_use_text_option(&row, "email", &key.key);
+        let site_web = decrypt_or_use_text_option(&row, "site_web", &key.key);
+        let annee_scolaire_debut = decrypt_or_use_text(&row, "annee_scolaire_debut", &key.key);
+        let annee_scolaire_fin = decrypt_or_use_text(&row, "annee_scolaire_fin", &key.key);
+        let statut = decrypt_or_use_text(&row, "statut", &key.key);
+        let date_creation = decrypt_or_use_text(&row, "date_creation", &key.key);
+        let date_modification = decrypt_or_use_text_option(&row, "date_modification", &key.key);
+        let synced: i32 = row.get("synced");
+        let sync_date: Option<String> = row.get("sync_date");
 
-        match encrypted.decrypt(&key.key) {
-            Ok(mut etab) => {
-                let id_uuid: Uuid = row.get("id_etablissement");
-                etab.id_etablissement = id_uuid.to_string();
-                
-                let date_creation: chrono::DateTime<chrono::Utc> = row.get("date_creation");
-                etab.date_creation = date_creation.to_rfc3339();
-                
-                let date_modification: Option<chrono::DateTime<chrono::Utc>> = row.get("date_modification");
-                etab.date_modification = date_modification.map(|d| d.to_rfc3339());
-                
-                let sync_date: Option<chrono::DateTime<chrono::Utc>> = row.get("sync_date");
-                etab.sync_date = sync_date.map(|d| d.to_rfc3339());
-                
-                etablissements.push(etab);
-            }
-            Err(e) => {
-                let id: String = row.get("id_etablissement");
-                warn!("⚠️ Erreur déchiffrement établissement {}: {}", id, e);
-            }
-        }
+        let etab = Etablissement {
+            id_etablissement,
+            nom,
+            sigle,
+            numero_agrement,
+            numero_fiscal,
+            registre_commerciale,
+            type_etablissement,
+            statut_juridique,
+            pays,
+            region,
+            ville,
+            commune,
+            quartier,
+            adresse,
+            code_postal,
+            telephone_principal,
+            telephone_secondaire,
+            email,
+            site_web,
+            annee_scolaire_debut,
+            annee_scolaire_fin,
+            statut,
+            date_creation,
+            date_modification,
+            synced: synced as i64,
+            sync_date,
+        };
+        
+        etablissements.push(etab);
     }
 
     info!("📥 {} établissements modifiés depuis {}", etablissements.len(), since);
@@ -442,7 +525,6 @@ pub async fn get_updated_since(
 // UTILITAIRES
 // ================================================================
 
-/// ✅ Vérifie si un établissement existe
 pub async fn exists(pool: &PgPool, id: &str) -> Result<bool> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM Etablissement WHERE id_etablissement = $1"
@@ -454,7 +536,6 @@ pub async fn exists(pool: &PgPool, id: &str) -> Result<bool> {
     Ok(count > 0)
 }
 
-/// ✅ Supprime un établissement (soft delete)
 pub async fn soft_delete(pool: &PgPool, id: &str) -> Result<bool> {
     let result = sqlx::query(
         r#"

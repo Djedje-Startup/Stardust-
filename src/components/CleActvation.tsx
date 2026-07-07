@@ -1,4 +1,4 @@
-// frontend/src/components/CleActivation.tsx - AVEC NORMALISATION
+// frontend/src/components/CleActivation.tsx - AVEC NORMALISATION ET RÉINITIALISATION
 
 import { useState, useEffect } from "react";
 import { invoke } from '@tauri-apps/api/core';
@@ -401,11 +401,14 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
   // ✅ État pour les plans disponibles
   const [availablePlans, setAvailablePlans] = useState<string[]>([]);
   
-  // État pour les données du formulaire d'établissement
+  // ✅ État pour les données du formulaire d'établissement
   const [etablissementData, setEtablissementData] = useState<EtablissementInfo | null>(null);
   const [isEtablissementStep, setIsEtablissementStep] = useState(false);
   
-  // ✅ FormData - SUPPRESSION de expires et maxUses
+  // ✅ NOUVEAU : Clé pour forcer la réinitialisation du formulaire EtablissementForm
+  const [etablissementFormKey, setEtablissementFormKey] = useState<number>(0);
+  
+  // ✅ FormData
   const [form, setForm] = useState<FormData>({
     school: "",
     offre_id: "",
@@ -485,6 +488,13 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
     notify(msg, type);
   }
 
+  // ✅ Fonction pour réinitialiser le formulaire d'établissement
+  const resetEtablissementForm = () => {
+    setEtablissementData(null);
+    setEtablissementFormKey(prev => prev + 1); // Force le re-rendu du formulaire
+    setIsEtablissementStep(false);
+  };
+
   // EXPORT vers fichier .licpkg
   const handleExportToFile = async (key: ActivationKey) => {
     try {
@@ -555,9 +565,12 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
         showToast('✅ Licence générée avec succès', 'green');
       }
       
+      // ✅ RÉINITIALISER LE FORMULAIRE
+      resetEtablissementForm();
       setModal(null);
-      setIsEtablissementStep(false);
-      setEtablissementData(null);
+      
+      // ✅ Réinitialiser l'aperçu de la clé
+      setPreviewKey(genKey());
       
       await loadLicences();
       
@@ -688,7 +701,17 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
         <div className="flex gap-2">
           <button className="inline-flex items-center gap-1.5 h-[34px] px-3.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#30363d] hover:text-[#e6edf3] hover:bg-[#161b22]" onClick={() => setModal("audit")}><Ico d={I.shield} s={13}/> Audit sécurité</button>
           <button className="inline-flex items-center gap-1.5 h-[34px] px-3.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#30363d] hover:text-[#e6edf3] hover:bg-[#161b22]" onClick={() => showToast("Export CSV…", "blue")}><Ico d={I.export} s={13}/> Exporter</button>
-          <button className="inline-flex items-center gap-1.5 h-[34px] px-3.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-[#388bfd] text-white hover:bg-[#58a6ff]" onClick={() => { setPreviewKey(genKey()); setModal("generate"); }}><Ico d={I.plus} s={13}/> Générer une clé</button>
+          <button 
+            className="inline-flex items-center gap-1.5 h-[34px] px-3.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-[#388bfd] text-white hover:bg-[#58a6ff]" 
+            onClick={() => { 
+              setPreviewKey(genKey()); 
+              // ✅ Réinitialiser le formulaire avant d'ouvrir le modal
+              resetEtablissementForm();
+              setModal("generate"); 
+            }}
+          >
+            <Ico d={I.plus} s={13}/> Générer une clé
+          </button>
         </div>
       </div>
 
@@ -867,7 +890,7 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
         </>
       )}
 
-      {/* MODAL GÉNÉRER - AVEC FORMULAIRE ÉTABLISSEMENT */}
+      {/* MODAL GÉNÉRER - AVEC FORMULAIRE ÉTABLISSEMENT RÉINITIALISABLE */}
       {modal === "generate" && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center z-[1000] p-5 animate-[kaFadeIn_0.2s]" onClick={e => e.target === e.currentTarget && setModal(null)}>
           <div className="bg-[#0d1117] border border-[#30363d] w-full max-w-[600px] max-h-[90vh] overflow-y-auto animate-[kaSlideUp_0.25s_cubic-bezier(0.4,0,0.2,1)]">
@@ -882,8 +905,7 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
               </div>
               <button className="w-6 h-6 bg-transparent border-none text-[#484f58] cursor-pointer flex items-center justify-center transition-colors duration-150 hover:text-[#e6edf3]" onClick={() => { 
                 setModal(null); 
-                setIsEtablissementStep(false);
-                setEtablissementData(null);
+                resetEtablissementForm();
               }}>
                 <Ico d={I.close} s={14}/>
               </button>
@@ -933,7 +955,7 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
                     </select>
                   </div>
 
-                  {/* ✅ Date d'expiration - AFFICHAGE DE LA VRAIE DATE CALCULÉE */}
+                  {/* ✅ Date d'expiration */}
                   <div className="mb-3.5">
                     <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.6px] uppercase text-[#484f58] mb-1.5">
                       <Ico d={I.clock} s={11}/> Date d'expiration
@@ -994,7 +1016,7 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
                       ))}
                     </div>
                     
-                    {/* ✅ Champ IP Range - visible uniquement si ipRestrict est activé */}
+                    {/* ✅ Champ IP Range */}
                     {form.ipRestrict && (
                       <div className="mt-3">
                         <div className="text-[11px] font-semibold tracking-[0.6px] uppercase text-[#484f58] mb-1.5">
@@ -1040,7 +1062,10 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
                   </div>
                 </>
               ) : (
+                // ✅ EtablissementForm avec la clé pour forcer la réinitialisation
                 <EtablissementForm
+                  key={etablissementFormKey}
+                  resetKey={etablissementFormKey}
                   initialData={etablissementData || undefined}
                   onComplete={handleGenerateWithEtablissement}
                   onBack={() => setIsEtablissementStep(false)}
@@ -1054,13 +1079,21 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
               <div className="p-4 pt-3 border-t border-[#21262d] flex justify-end gap-2 sticky bottom-0 bg-[#0d1117]">
                 <button 
                   className="inline-flex items-center gap-1.5 h-[34px] px-3.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#30363d] hover:text-[#e6edf3] hover:bg-[#161b22]"
-                  onClick={() => setModal(null)}
+                  onClick={() => { 
+                    setModal(null); 
+                    resetEtablissementForm();
+                  }}
                 >
                   Annuler
                 </button>
                 <button 
                   className="inline-flex items-center gap-1.5 h-[34px] px-3.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-[#388bfd] text-white hover:bg-[#58a6ff]"
-                  onClick={() => setIsEtablissementStep(true)}
+                  onClick={() => {
+                    // ✅ Réinitialiser les données de l'établissement avant d'aller à l'étape suivante
+                    setEtablissementData(null);
+                    setEtablissementFormKey(prev => prev + 1);
+                    setIsEtablissementStep(true);
+                  }}
                   disabled={!form.offre_id}
                 >
                   <Ico d={I.plus} s={13}/> Suivant - Infos établissement

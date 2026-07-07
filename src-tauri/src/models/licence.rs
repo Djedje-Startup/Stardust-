@@ -1,10 +1,14 @@
-// src/models/licence.rs - AVEC CHIFFREMENT (CORRIGÉ DÉFINITIVEMENT)
+// src/models/licence.rs - AVEC CHIFFREMENT (CORRIGÉ DÉFINITIVEMENT - v2)
 // ✅ RÈGLE : seuls les champs TEXTE sensibles sont chiffrés (Vec<u8>).
-//    Tous les compteurs/flags numériques (uses, hw_lock, two_fa, ip_restrict,
-//    auto_revoke, sec_score, revocations, synced) restent en i64 EN CLAIR,
-//    car ce sont de vrais INTEGER dans le schéma SQL (SQLite ET PostgreSQL),
-//    et certains sont utilisés dans de l'arithmétique SQL directe
-//    (ex: "revocations = revocations + 1"), ce qui est impossible sur un BLOB.
+//    Tous les compteurs/flags numériques restent en i64 EN CLAIR.
+// ⚠️ ATTENTION : decrypt_or_raw NE DOIT JAMAIS contenir de heuristique du
+//    type "si c'est du texte ASCII imprimable, c'est déjà en clair".
+//    Un JSON chiffré (base64 + accolades + deux-points) EST composé à 100%
+//    de caractères ASCII imprimables. Une telle heuristique fait donc
+//    TOUJOURS échouer le vrai déchiffrement et casse silencieusement
+//    l'affichage (données "en clair" qui sont en fait le JSON chiffré brut).
+//    Si ce commentaire disparaît d'une future version, vérifier que le
+//    bloc heuristique n'a pas été réintroduit par erreur.
 
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -51,18 +55,13 @@ pub struct ActivationKey {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ActivationKeyEncrypted {
-    // ✅ ID non chiffré
     pub id: i64,
-    
-    // ✅ Champs texte sensibles : chiffrés (Vec<u8>)
     pub key_text: Vec<u8>,
     pub school_name: Vec<u8>,
     pub plan: Vec<u8>,
     pub status: Vec<u8>,
     pub created_at: Vec<u8>,
     pub expires_at: Vec<u8>,
-    
-    // ✅ TOUS les compteurs/flags numériques restent en i64, EN CLAIR
     pub uses: i64,
     pub hw_lock: i64,
     pub two_fa: i64,
@@ -71,8 +70,6 @@ pub struct ActivationKeyEncrypted {
     pub sec_score: i64,
     pub revocations: i64,
     pub synced: i64,
-    
-    // ✅ Champs texte optionnels : chiffrés
     pub secret_2fa: Option<Vec<u8>>,
     pub fingerprint: Option<Vec<u8>>,
     pub activation_method: Vec<u8>,
@@ -98,14 +95,12 @@ impl ActivationKey {
     pub fn encrypt(&self, key: &[u8]) -> Result<ActivationKeyEncrypted> {
         Ok(ActivationKeyEncrypted {
             id: self.id,
-            // ✅ Champs texte chiffrés
             key_text: SmartEncryption::encrypt_smart(self.key_text.as_bytes(), DataSensitivity::Critical, key)?,
             school_name: SmartEncryption::encrypt_smart(self.school_name.as_bytes(), DataSensitivity::Sensitive, key)?,
             plan: SmartEncryption::encrypt_smart(self.plan.as_bytes(), DataSensitivity::Sensitive, key)?,
             status: SmartEncryption::encrypt_smart(self.status.as_bytes(), DataSensitivity::Sensitive, key)?,
             created_at: SmartEncryption::encrypt_smart(self.created_at.as_bytes(), DataSensitivity::Public, key)?,
             expires_at: SmartEncryption::encrypt_smart(self.expires_at.as_bytes(), DataSensitivity::Sensitive, key)?,
-            // ✅ Tous les champs numériques : copiés tels quels, EN CLAIR
             uses: self.uses,
             hw_lock: self.hw_lock,
             two_fa: self.two_fa,
@@ -114,7 +109,6 @@ impl ActivationKey {
             sec_score: self.sec_score,
             revocations: self.revocations,
             synced: self.synced,
-            // ✅ Autres champs texte chiffrés
             secret_2fa: self.secret_2fa.as_ref().map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Critical, key)).transpose()?,
             fingerprint: self.fingerprint.as_ref().map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key)).transpose()?,
             activation_method: SmartEncryption::encrypt_smart(self.activation_method.as_bytes(), DataSensitivity::Public, key)?,
@@ -132,19 +126,15 @@ impl ActivationKey {
 // ================================================================
 
 impl ActivationKeyEncrypted {
-    /// Fonction helper : essaye de déchiffrer un champ texte, sinon garde en clair
-    /// (compatibilité avec d'éventuelles valeurs historiques stockées en clair)
+    /// ✅ CORRIGÉ (encore) : on tente TOUJOURS le vrai déchiffrement en
+    /// premier, sans AUCUNE heuristique de type "texte imprimable = déjà
+    /// en clair". Ne retombe sur les octets bruts qu'en cas d'échec réel
+    /// de SmartEncryption::decrypt_smart.
     fn decrypt_or_raw(data: &[u8], key: &[u8]) -> Result<Vec<u8>> {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        
-        if let Ok(s) = std::str::from_utf8(data) {
-            if s.chars().all(|c| c.is_ascii() || c.is_alphabetic() || c.is_numeric() || c.is_whitespace() || c == '_' || c == '-' || c == ':') {
-                return Ok(data.to_vec());
-            }
-        }
-        
+
         match SmartEncryption::decrypt_smart(data, key) {
             Ok((decrypted, _)) => Ok(decrypted),
             Err(e) => {
@@ -225,7 +215,6 @@ impl ActivationKeyEncrypted {
             status,
             created_at,
             expires_at,
-            // ✅ Champs numériques : copiés tels quels, déjà en clair
             uses: self.uses,
             hw_lock: self.hw_lock,
             two_fa: self.two_fa,

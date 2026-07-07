@@ -1,4 +1,8 @@
-// src/models/etablissement.rs - AVEC CHIFFREMENT (champs CHECK en clair)
+// src/models/etablissement.rs - AVEC CHIFFREMENT (CORRIGÉ DÉFINITIVEMENT)
+// ✅ CORRIGÉ : decrypt_or_raw ne fait plus l'hypothèse erronée "texte
+//    imprimable = déjà en clair" (un JSON chiffré base64 EST du texte
+//    ASCII imprimable, donc cette heuristique empêchait tout déchiffrement
+//    réel). On tente toujours le vrai déchiffrement en premier.
 
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -203,21 +207,18 @@ pub struct EtablissementEncrypted {
 }
 
 impl EtablissementEncrypted {
-    /// ✅ Fonction helper : essaye de déchiffrer, sinon garde en clair
+    /// ✅ CORRIGÉ : on tente TOUJOURS le vrai déchiffrement en premier.
+    ///    On ne retombe sur les octets bruts qu'en cas d'échec réel de
+    ///    SmartEncryption::decrypt_smart (ex: donnée historique déjà en
+    ///    clair, ou format vraiment invalide) — jamais sur la base d'une
+    ///    supposition "ça ressemble à du texte imprimable", qui matchait
+    ///    à tort n'importe quel JSON chiffré (base64 + JSON = toujours
+    ///    composé de caractères ASCII imprimables).
     fn decrypt_or_raw(data: &[u8], key: &[u8]) -> Result<Vec<u8>> {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        
-        // Vérifier si les données ressemblent à du texte UTF-8
-        if let Ok(s) = std::str::from_utf8(data) {
-            // Si c'est du texte valide, c'est probablement en clair
-            if s.chars().all(|c| c.is_ascii() || c.is_alphabetic() || c.is_numeric() || c.is_whitespace() || c == '_' || c == '-' || c == ':' || c == '@' || c == '.') {
-                return Ok(data.to_vec());
-            }
-        }
-        
-        // Essayer de déchiffrer
+
         match SmartEncryption::decrypt_smart(data, key) {
             Ok((decrypted, _)) => Ok(decrypted),
             Err(e) => {
@@ -231,24 +232,26 @@ impl EtablissementEncrypted {
     pub fn decrypt(&self, key: &[u8]) -> Result<Etablissement> {
         let nom_bytes = Self::decrypt_or_raw(&self.nom, key)?;
         let nom = String::from_utf8(nom_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.nom).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour nom: {}", e))?;
 
         let sigle = if let Some(ref s) = self.sigle {
             let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+            Some(String::from_utf8(dec)
+                .map_err(|e| anyhow!("Erreur conversion UTF-8 pour sigle: {}", e))?)
         } else { None };
 
         let numero_agrement_bytes = Self::decrypt_or_raw(&self.numero_agrement, key)?;
         let numero_agrement = String::from_utf8(numero_agrement_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.numero_agrement).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour numero_agrement: {}", e))?;
 
         let numero_fiscal_bytes = Self::decrypt_or_raw(&self.numero_fiscal, key)?;
         let numero_fiscal = String::from_utf8(numero_fiscal_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.numero_fiscal).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour numero_fiscal: {}", e))?;
 
         let registre_commerciale = if let Some(ref s) = self.registre_commerciale {
             let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+            Some(String::from_utf8(dec)
+                .map_err(|e| anyhow!("Erreur conversion UTF-8 pour registre_commerciale: {}", e))?)
         } else { None };
 
         // ✅ EN CLAIR
@@ -257,72 +260,79 @@ impl EtablissementEncrypted {
 
         let pays_bytes = Self::decrypt_or_raw(&self.pays, key)?;
         let pays = String::from_utf8(pays_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.pays).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour pays: {}", e))?;
 
         let region_bytes = Self::decrypt_or_raw(&self.region, key)?;
         let region = String::from_utf8(region_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.region).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour region: {}", e))?;
 
         let ville_bytes = Self::decrypt_or_raw(&self.ville, key)?;
         let ville = String::from_utf8(ville_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.ville).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour ville: {}", e))?;
 
         let commune = if let Some(ref s) = self.commune {
             let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+            Some(String::from_utf8(dec)
+                .map_err(|e| anyhow!("Erreur conversion UTF-8 pour commune: {}", e))?)
         } else { None };
 
         let quartier = if let Some(ref s) = self.quartier {
             let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+            Some(String::from_utf8(dec)
+                .map_err(|e| anyhow!("Erreur conversion UTF-8 pour quartier: {}", e))?)
         } else { None };
 
         let adresse_bytes = Self::decrypt_or_raw(&self.adresse, key)?;
         let adresse = String::from_utf8(adresse_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.adresse).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour adresse: {}", e))?;
 
         let code_postal = if let Some(ref s) = self.code_postal {
             let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+            Some(String::from_utf8(dec)
+                .map_err(|e| anyhow!("Erreur conversion UTF-8 pour code_postal: {}", e))?)
         } else { None };
 
         let telephone_principal_bytes = Self::decrypt_or_raw(&self.telephone_principal, key)?;
         let telephone_principal = String::from_utf8(telephone_principal_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.telephone_principal).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour telephone_principal: {}", e))?;
 
         let telephone_secondaire = if let Some(ref s) = self.telephone_secondaire {
             let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+            Some(String::from_utf8(dec)
+                .map_err(|e| anyhow!("Erreur conversion UTF-8 pour telephone_secondaire: {}", e))?)
         } else { None };
 
         let email = if let Some(ref s) = self.email {
             let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+            Some(String::from_utf8(dec)
+                .map_err(|e| anyhow!("Erreur conversion UTF-8 pour email: {}", e))?)
         } else { None };
 
         let site_web = if let Some(ref s) = self.site_web {
             let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+            Some(String::from_utf8(dec)
+                .map_err(|e| anyhow!("Erreur conversion UTF-8 pour site_web: {}", e))?)
         } else { None };
 
         let annee_scolaire_debut_bytes = Self::decrypt_or_raw(&self.annee_scolaire_debut, key)?;
         let annee_scolaire_debut = String::from_utf8(annee_scolaire_debut_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.annee_scolaire_debut).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour annee_scolaire_debut: {}", e))?;
 
         let annee_scolaire_fin_bytes = Self::decrypt_or_raw(&self.annee_scolaire_fin, key)?;
         let annee_scolaire_fin = String::from_utf8(annee_scolaire_fin_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.annee_scolaire_fin).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour annee_scolaire_fin: {}", e))?;
 
         // ✅ EN CLAIR
         let statut = self.statut.clone();
 
         let date_creation_bytes = Self::decrypt_or_raw(&self.date_creation, key)?;
         let date_creation = String::from_utf8(date_creation_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.date_creation).to_string());
+            .map_err(|e| anyhow!("Erreur conversion UTF-8 pour date_creation: {}", e))?;
 
         let date_modification = if let Some(ref s) = self.date_modification {
             let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec).unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
+            Some(String::from_utf8(dec)
+                .map_err(|e| anyhow!("Erreur conversion UTF-8 pour date_modification: {}", e))?)
         } else { None };
 
         Ok(Etablissement {

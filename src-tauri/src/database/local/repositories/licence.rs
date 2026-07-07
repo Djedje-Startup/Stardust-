@@ -1,4 +1,5 @@
-// src/database/local/repositories/licence.rs - AVEC CHIFFREMENT (CORRIGÉ DÉFINITIVEMENT)
+// src/database/local/repositories/licence.rs
+// ✅ VERSION CORRIGÉE - SANS DOUBLONS
 // ✅ hw_lock, two_fa, ip_restrict, sec_score, revocations, synced sont des i64
 //    EN CLAIR (vrais INTEGER en base), pas des Vec<u8> chiffrés.
 

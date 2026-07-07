@@ -1,6 +1,6 @@
-// src/sync/engine.rs - AVEC CHIFFREMENT (SANS max_uses - CORRIGÉ)
+// src/sync/engine.rs - VERSION CORRIGÉE COMPLÈTE
 
-use sqlx::{SqlitePool, PgPool, Row};
+use sqlx::{SqlitePool, PgPool, Row, Executor, Postgres};
 use anyhow::Result;
 use log::{info, error, warn};
 use crate::database::local::repositories as LocalRepo;
@@ -35,7 +35,7 @@ impl SyncEngine {
         let mut total_uploaded = 0;
         let mut total_downloaded = 0;
         
-        // ✅ 1. Synchronisation des établissements
+        // ✅ 1. Établissements
         match self.sync_etablissements_local_to_remote().await {
             Ok(count) => {
                 total_uploaded += count;
@@ -55,7 +55,7 @@ impl SyncEngine {
             }
         }
 
-        // ✅ 2. Synchronisation des offres (PostgreSQL → SQLite seulement)
+        // ✅ 2. Offres
         match self.sync_offres_remote_to_local().await {
             Ok(count) => {
                 total_downloaded += count;
@@ -66,7 +66,7 @@ impl SyncEngine {
             }
         }
 
-        // ✅ 3. Synchronisation des licences
+        // ✅ 3. Licences
         match self.sync_licences_local_to_remote().await {
             Ok(count) => {
                 total_uploaded += count;
@@ -86,7 +86,7 @@ impl SyncEngine {
             }
         }
 
-        // ✅ 4. Synchronisation des abonnements
+        // ✅ 4. Abonnements
         match self.sync_abonnements_local_to_remote().await {
             Ok(count) => {
                 total_uploaded += count;
@@ -107,12 +107,11 @@ impl SyncEngine {
         }
 
         info!("✅ Sync complète: {} uploadés, {} downloadés", total_uploaded, total_downloaded);
-        
         Ok((total_uploaded, total_downloaded))
     }
 
     // ================================================================
-    // SYNC ÉTABLISSEMENTS - Local → Remote (SQLite → PostgreSQL)
+    // SYNC ÉTABLISSEMENTS - Local → Remote
     // ================================================================
 
     pub async fn sync_etablissements_local_to_remote(&self) -> Result<usize> {
@@ -134,8 +133,8 @@ impl SyncEngine {
 
         for etab in &etablissements {
             if etab.id_etablissement.is_empty() {
-                error!("❌ ID vide pour '{}', génération forcée", etab.nom);
                 let new_id = Uuid::new_v4().to_string();
+                warn!("🆔 ID vide pour '{}', génération forcée", etab.nom);
                 
                 sqlx::query(
                     r#"
@@ -191,7 +190,7 @@ impl SyncEngine {
     }
 
     // ================================================================
-    // SYNC ÉTABLISSEMENTS - Remote → Local (PostgreSQL → SQLite)
+    // SYNC ÉTABLISSEMENTS - Remote → Local
     // ================================================================
 
     pub async fn sync_etablissements_remote_to_local(&self) -> Result<usize> {
@@ -266,7 +265,7 @@ impl SyncEngine {
     }
 
     // ================================================================
-    // SYNC OFFRES - Remote → Local (PostgreSQL → SQLite)
+    // SYNC OFFRES - Remote → Local
     // ================================================================
 
     pub async fn sync_offres_remote_to_local(&self) -> Result<usize> {
@@ -428,7 +427,7 @@ impl SyncEngine {
     }
 
     // ================================================================
-    // SYNC LICENCES - Local → Remote (SQLite → PostgreSQL)
+    // SYNC LICENCES - Local → Remote (CORRIGÉ - UUID + STATUS NORMALISÉ)
     // ================================================================
 
     pub async fn sync_licences_local_to_remote(&self) -> Result<usize> {
@@ -446,7 +445,97 @@ impl SyncEngine {
         let mut tx = self.remote.begin().await?;
 
         for licence in &licences {
-            RemoteRepo::licence::upsert(&mut *tx, licence, &self.key_manager).await?;
+            // ✅ Normaliser le statut pour PostgreSQL (minuscules)
+            let status_normalized = match licence.status.to_lowercase().as_str() {
+                "active" => "active",
+                "expired" => "expired",
+                "suspended" => "suspended",
+                "revoked" => "revoked",
+                _ => "active", // Valeur par défaut
+            };
+
+            // ✅ Convertir id_etablissement en UUID ou NULL
+            let id_etablissement_uuid: Option<Uuid> = licence.id_etablissement
+                .as_ref()
+                .and_then(|s| Uuid::parse_str(s).ok());
+
+            // ✅ Convertir les dates en TIMESTAMPTZ
+            let created_at = chrono::DateTime::parse_from_rfc3339(&licence.created_at)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            
+            let expires_at = chrono::DateTime::parse_from_rfc3339(&licence.expires_at)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            
+            let sync_date = licence.sync_date.as_ref()
+                .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+
+            // ✅ Récupérer les données déchiffrées
+            let key = self.key_manager.get_current_key();
+            let encrypted = licence.encrypt(&key.key)?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO activation_keys (
+                    id, key_text, school_name, plan, status,
+                    created_at, expires_at, uses,
+                    hw_lock, two_fa, secret_2fa, ip_restrict, auto_revoke, sec_score,
+                    fingerprint, activation_method, revocations,
+                    key_hash, note, created_by, id_etablissement,
+                    synced, sync_date
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+                ON CONFLICT (id) DO UPDATE SET
+                    key_text = EXCLUDED.key_text,
+                    school_name = EXCLUDED.school_name,
+                    plan = EXCLUDED.plan,
+                    status = EXCLUDED.status,
+                    expires_at = EXCLUDED.expires_at,
+                    uses = EXCLUDED.uses,
+                    hw_lock = EXCLUDED.hw_lock,
+                    two_fa = EXCLUDED.two_fa,
+                    secret_2fa = EXCLUDED.secret_2fa,
+                    ip_restrict = EXCLUDED.ip_restrict,
+                    auto_revoke = EXCLUDED.auto_revoke,
+                    sec_score = EXCLUDED.sec_score,
+                    fingerprint = EXCLUDED.fingerprint,
+                    activation_method = EXCLUDED.activation_method,
+                    revocations = EXCLUDED.revocations,
+                    key_hash = EXCLUDED.key_hash,
+                    note = EXCLUDED.note,
+                    created_by = EXCLUDED.created_by,
+                    id_etablissement = EXCLUDED.id_etablissement,
+                    synced = EXCLUDED.synced,
+                    sync_date = EXCLUDED.sync_date
+                "#
+            )
+            .bind(encrypted.id)                        // $1 - i64
+            .bind(&encrypted.key_text)                 // $2 - Vec<u8>
+            .bind(&encrypted.school_name)              // $3 - Vec<u8>
+            .bind(&encrypted.plan)                     // $4 - Vec<u8>
+            .bind(status_normalized)                   // ✅ $5 - String (status normalisé)
+            .bind(created_at)                          // $6 - TIMESTAMPTZ
+            .bind(expires_at)                          // $7 - TIMESTAMPTZ
+            .bind(encrypted.uses)                      // $8 - i64
+            .bind(encrypted.hw_lock)                   // $9 - i64
+            .bind(encrypted.two_fa)                    // $10 - i64
+            .bind(&encrypted.secret_2fa)               // $11 - Option<Vec<u8>>
+            .bind(encrypted.ip_restrict)               // $12 - i64
+            .bind(encrypted.auto_revoke)               // $13 - i64
+            .bind(encrypted.sec_score)                 // $14 - i64
+            .bind(&encrypted.fingerprint)              // $15 - Option<Vec<u8>>
+            .bind(&encrypted.activation_method)        // $16 - Vec<u8>
+            .bind(encrypted.revocations)               // $17 - i64
+            .bind(&encrypted.key_hash)                 // $18 - Vec<u8>
+            .bind(&encrypted.note)                     // $19 - Option<Vec<u8>>
+            .bind(&encrypted.created_by)               // $20 - Option<Vec<u8>>
+            .bind(id_etablissement_uuid)               // ✅ $21 - Option<Uuid>
+            .bind(encrypted.synced)                    // $22 - i64
+            .bind(sync_date)                           // $23 - Option<TIMESTAMPTZ>
+            .execute(&mut *tx)
+            .await?;
+
             LocalRepo::licence::mark_synced(&self.local, licence.id).await?;
         }
 
@@ -457,7 +546,7 @@ impl SyncEngine {
     }
 
     // ================================================================
-    // SYNC LICENCES - Remote → Local (PostgreSQL → SQLite) - CORRIGÉ
+    // SYNC LICENCES - Remote → Local
     // ================================================================
 
     pub async fn sync_licences_remote_to_local(&self) -> Result<usize> {
@@ -481,7 +570,7 @@ impl SyncEngine {
             .is_some();
 
             if !exists {
-                // ✅ INSERT avec les bons types pour les colonnes
+                // ✅ Les données sont déjà déchiffrées par get_all
                 sqlx::query(
                     r#"
                     INSERT INTO activation_keys (
@@ -491,7 +580,7 @@ impl SyncEngine {
                         fingerprint, activation_method, revocations,
                         key_hash, note, created_by, id_etablissement,
                         synced, sync_date
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#
                 )
                 .bind(licence.id)                           // i64
@@ -501,12 +590,12 @@ impl SyncEngine {
                 .bind(&licence.status)                      // String
                 .bind(&licence.created_at)                  // String
                 .bind(&licence.expires_at)                  // String
-                .bind(licence.uses)                         // i64 (NON CHIFFRÉ)
+                .bind(licence.uses)                         // i64
                 .bind(licence.hw_lock)                      // i64
                 .bind(licence.two_fa)                       // i64
                 .bind(&licence.secret_2fa)                  // Option<String>
                 .bind(licence.ip_restrict)                  // i64
-                .bind(licence.auto_revoke)                  // i64 (NON CHIFFRÉ)
+                .bind(licence.auto_revoke)                  // i64
                 .bind(licence.sec_score)                    // i64
                 .bind(&licence.fingerprint)                 // Option<String>
                 .bind(&licence.activation_method)           // String
@@ -530,7 +619,7 @@ impl SyncEngine {
     }
 
     // ================================================================
-    // SYNC ABONNEMENTS - Local → Remote (SQLite → PostgreSQL)
+    // SYNC ABONNEMENTS - Local → Remote (CORRIGÉ - UUID + BOOLEAN)
     // ================================================================
 
     pub async fn sync_abonnements_local_to_remote(&self) -> Result<usize> {
@@ -566,132 +655,140 @@ impl SyncEngine {
         let mut tx = self.remote.begin().await?;
 
         for record in abonnements {
-            let abonnement_id: String = record.get("abonnement_id");
-            let id_etablissement: String = record.get("id_etablissement");
-            let licence_id: String = record.get("licence_id");
-            let offre_id: Option<String> = record.get("offre_id");
+            // ✅ Convertir les IDs en UUID
+            let abonnement_id = match Uuid::parse_str(&record.get::<String, _>("abonnement_id")) {
+                Ok(uuid) => uuid,
+                Err(_) => Uuid::new_v4(),
+            };
+            
+            let id_etablissement = match Uuid::parse_str(&record.get::<String, _>("id_etablissement")) {
+                Ok(uuid) => uuid,
+                Err(_) => {
+                    error!("❌ id_etablissement invalide, génération d'un nouveau");
+                    Uuid::new_v4()
+                }
+            };
+            
+            let licence_id = match Uuid::parse_str(&record.get::<String, _>("licence_id")) {
+                Ok(uuid) => uuid,
+                Err(_) => {
+                    error!("❌ licence_id invalide, génération d'un nouveau");
+                    Uuid::new_v4()
+                }
+            };
+            
+            let offre_id: Option<Uuid> = record.get::<Option<String>, _>("offre_id")
+                .and_then(|s| Uuid::parse_str(&s).ok());
+
             let plan: String = record.get("plan");
             let duree: String = record.get("duree");
             let montant_original: i32 = record.get("montant_original");
             let montant_remise: i32 = record.get("montant_remise");
             let montant_final: i32 = record.get("montant_final");
             let devise: String = record.get("devise");
-            let date_debut: String = record.get("date_debut");
-            let date_debut_periode: Option<String> = record.get("date_debut_periode");
-            let date_fin_periode: Option<String> = record.get("date_fin_periode");
-            let date_prochain_paiement: Option<String> = record.get("date_prochain_paiement");
-            let date_fin: Option<String> = record.get("date_fin");
-            let date_annulation: Option<String> = record.get("date_annulation");
             let statut: String = record.get("statut");
             let statut_renouvellement: String = record.get("statut_renouvellement");
-            let renouvellement_auto: i32 = record.get("renouvellement_auto");
+            
+            // ✅ Convertir renouvellement_auto en booléen
+            let renouvellement_auto_i32: i32 = record.get("renouvellement_auto");
+            let renouvellement_auto_bool = renouvellement_auto_i32 == 1;
+
             let metadata: Option<String> = record.get("metadata");
-            let created_at: String = record.get("created_at");
-            let updated_at: String = record.get("updated_at");
 
-            let exists = sqlx::query_scalar::<_, i64>(
-                "SELECT 1 FROM abonnements WHERE abonnement_id = $1"
+            // ✅ Convertir les dates en TIMESTAMPTZ
+            let date_debut = chrono::DateTime::parse_from_rfc3339(&record.get::<String, _>("date_debut"))
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            
+            let date_debut_periode = record.get::<Option<String>, _>("date_debut_periode")
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            
+            let date_fin_periode = record.get::<Option<String>, _>("date_fin_periode")
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            
+            let date_prochain_paiement = record.get::<Option<String>, _>("date_prochain_paiement")
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            
+            let date_fin = record.get::<Option<String>, _>("date_fin")
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            
+            let date_annulation = record.get::<Option<String>, _>("date_annulation")
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+
+            let created_at = chrono::DateTime::parse_from_rfc3339(&record.get::<String, _>("created_at"))
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            
+            let updated_at = chrono::DateTime::parse_from_rfc3339(&record.get::<String, _>("updated_at"))
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+
+            let now = chrono::Utc::now();
+
+            let result = sqlx::query(
+                r#"
+                INSERT INTO abonnements (
+                    abonnement_id, id_etablissement, licence_id, offre_id,
+                    plan, duree, montant_original, montant_remise, montant_final,
+                    devise, date_debut, date_debut_periode, date_fin_periode,
+                    date_prochain_paiement, date_fin, date_annulation,
+                    statut, statut_renouvellement, renouvellement_auto,
+                    metadata, created_at, updated_at, synced, sync_date
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, 1, $23)
+                ON CONFLICT (abonnement_id) DO UPDATE SET
+                    id_etablissement = EXCLUDED.id_etablissement,
+                    licence_id = EXCLUDED.licence_id,
+                    offre_id = EXCLUDED.offre_id,
+                    plan = EXCLUDED.plan,
+                    duree = EXCLUDED.duree,
+                    montant_original = EXCLUDED.montant_original,
+                    montant_remise = EXCLUDED.montant_remise,
+                    montant_final = EXCLUDED.montant_final,
+                    devise = EXCLUDED.devise,
+                    date_debut = EXCLUDED.date_debut,
+                    date_debut_periode = EXCLUDED.date_debut_periode,
+                    date_fin_periode = EXCLUDED.date_fin_periode,
+                    date_prochain_paiement = EXCLUDED.date_prochain_paiement,
+                    date_fin = EXCLUDED.date_fin,
+                    date_annulation = EXCLUDED.date_annulation,
+                    statut = EXCLUDED.statut,
+                    statut_renouvellement = EXCLUDED.statut_renouvellement,
+                    renouvellement_auto = EXCLUDED.renouvellement_auto,
+                    metadata = EXCLUDED.metadata,
+                    updated_at = EXCLUDED.updated_at,
+                    synced = EXCLUDED.synced,
+                    sync_date = EXCLUDED.sync_date
+                "#
             )
-            .bind(&abonnement_id)
-            .fetch_optional(&self.remote)
-            .await?
-            .is_some();
-
-            let now = chrono::Utc::now().to_rfc3339();
-
-            let result = if exists {
-                sqlx::query(
-                    r#"
-                    UPDATE abonnements SET
-                        id_etablissement = $1,
-                        licence_id = $2,
-                        offre_id = $3,
-                        plan = $4,
-                        duree = $5,
-                        montant_original = $6,
-                        montant_remise = $7,
-                        montant_final = $8,
-                        devise = $9,
-                        date_debut = $10,
-                        date_debut_periode = $11,
-                        date_fin_periode = $12,
-                        date_prochain_paiement = $13,
-                        date_fin = $14,
-                        date_annulation = $15,
-                        statut = $16,
-                        statut_renouvellement = $17,
-                        renouvellement_auto = $18,
-                        metadata = $19,
-                        updated_at = $20,
-                        synced = 1,
-                        sync_date = $21
-                    WHERE abonnement_id = $22
-                    "#
-                )
-                .bind(&id_etablissement)
-                .bind(&licence_id)
-                .bind(&offre_id)
-                .bind(&plan)
-                .bind(&duree)
-                .bind(montant_original)
-                .bind(montant_remise)
-                .bind(montant_final)
-                .bind(&devise)
-                .bind(&date_debut)
-                .bind(&date_debut_periode)
-                .bind(&date_fin_periode)
-                .bind(&date_prochain_paiement)
-                .bind(&date_fin)
-                .bind(&date_annulation)
-                .bind(&statut)
-                .bind(&statut_renouvellement)
-                .bind(renouvellement_auto)
-                .bind(&metadata)
-                .bind(&updated_at)
-                .bind(&now)
-                .bind(&abonnement_id)
-                .execute(&mut *tx)
-                .await
-            } else {
-                sqlx::query(
-                    r#"
-                    INSERT INTO abonnements (
-                        abonnement_id, id_etablissement, licence_id, offre_id,
-                        plan, duree, montant_original, montant_remise, montant_final,
-                        devise, date_debut, date_debut_periode, date_fin_periode,
-                        date_prochain_paiement, date_fin, date_annulation,
-                        statut, statut_renouvellement, renouvellement_auto,
-                        metadata, created_at, updated_at, synced, sync_date
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
-                    "#
-                )
-                .bind(&abonnement_id)
-                .bind(&id_etablissement)
-                .bind(&licence_id)
-                .bind(&offre_id)
-                .bind(&plan)
-                .bind(&duree)
-                .bind(montant_original)
-                .bind(montant_remise)
-                .bind(montant_final)
-                .bind(&devise)
-                .bind(&date_debut)
-                .bind(&date_debut_periode)
-                .bind(&date_fin_periode)
-                .bind(&date_prochain_paiement)
-                .bind(&date_fin)
-                .bind(&date_annulation)
-                .bind(&statut)
-                .bind(&statut_renouvellement)
-                .bind(renouvellement_auto)
-                .bind(&metadata)
-                .bind(&created_at)
-                .bind(&updated_at)
-                .bind(1)
-                .bind(&now)
-                .execute(&mut *tx)
-                .await
-            };
+            .bind(abonnement_id)                         // $1 - UUID
+            .bind(id_etablissement)                      // $2 - UUID
+            .bind(licence_id)                            // $3 - UUID
+            .bind(offre_id)                              // $4 - Option<UUID>
+            .bind(&plan)                                 // $5 - String            .bind(&duree)                                // $6 - String
+            .bind(montant_original)                      // $7 - i32
+            .bind(montant_remise)                        // $8 - i32
+            .bind(montant_final)                         // $9 - i32
+            .bind(&devise)                               // $10 - String
+            .bind(date_debut)                            // $11 - TIMESTAMPTZ
+            .bind(date_debut_periode)                    // $12 - Option<TIMESTAMPTZ>
+            .bind(date_fin_periode)                      // $13 - Option<TIMESTAMPTZ>
+            .bind(date_prochain_paiement)                // $14 - Option<TIMESTAMPTZ>
+            .bind(date_fin)                              // $15 - Option<TIMESTAMPTZ>
+            .bind(date_annulation)                       // $16 - Option<TIMESTAMPTZ>
+            .bind(&statut)                               // $17 - String
+            .bind(&statut_renouvellement)                // $18 - String
+            .bind(renouvellement_auto_bool)              // ✅ $19 - BOOLEAN (true/false)
+            .bind(&metadata)                             // $20 - Option<String>
+            .bind(created_at)                            // $21 - TIMESTAMPTZ
+            .bind(updated_at)                            // $22 - TIMESTAMPTZ
+            .bind(now)                                   // $23 - TIMESTAMPTZ (sync_date)
+            .execute(&mut *tx)
+            .await;
 
             match result {
                 Ok(_) => {
@@ -702,8 +799,8 @@ impl SyncEngine {
                         WHERE abonnement_id = ?
                         "#
                     )
-                    .bind(&now)
-                    .bind(&abonnement_id)
+                    .bind(now.to_rfc3339())
+                    .bind(&abonnement_id.to_string())
                     .execute(&self.local)
                     .await?;
 
@@ -717,9 +814,12 @@ impl SyncEngine {
             }
         }
 
-        tx.commit().await?;
-
-        if !errors.is_empty() {
+        // ✅ Ne commit que si tout a réussi
+        if errors.is_empty() {
+            tx.commit().await?;
+        } else {
+            // ✅ Rollback en cas d'erreurs
+            tx.rollback().await?;
             warn!("⚠️ {} erreurs lors de la sync des abonnements", errors.len());
         }
 
@@ -728,7 +828,7 @@ impl SyncEngine {
     }
 
     // ================================================================
-    // SYNC ABONNEMENTS - Remote → Local (PostgreSQL → SQLite)
+    // SYNC ABONNEMENTS - Remote → Local
     // ================================================================
 
     pub async fn sync_abonnements_remote_to_local(&self) -> Result<usize> {
@@ -737,7 +837,7 @@ impl SyncEngine {
         let remote_abonnements = sqlx::query(
             r#"
             SELECT 
-                abonnement_id, id_etablissement, licence_id, offre_id,
+                abonnement_id::TEXT, id_etablissement::TEXT, licence_id::TEXT, offre_id::TEXT,
                 plan, duree, montant_original, montant_remise, montant_final,
                 devise, date_debut, date_debut_periode, date_fin_periode,
                 date_prochain_paiement, date_fin, date_annulation,
@@ -772,18 +872,37 @@ impl SyncEngine {
             let montant_remise: i32 = record.get("montant_remise");
             let montant_final: i32 = record.get("montant_final");
             let devise: String = record.get("devise");
-            let date_debut: String = record.get("date_debut");
-            let date_debut_periode: Option<String> = record.get("date_debut_periode");
-            let date_fin_periode: Option<String> = record.get("date_fin_periode");
-            let date_prochain_paiement: Option<String> = record.get("date_prochain_paiement");
-            let date_fin: Option<String> = record.get("date_fin");
-            let date_annulation: Option<String> = record.get("date_annulation");
             let statut: String = record.get("statut");
             let statut_renouvellement: String = record.get("statut_renouvellement");
             let renouvellement_auto: i32 = record.get("renouvellement_auto");
             let metadata: Option<String> = record.get("metadata");
-            let created_at: String = record.get("created_at");
-            let updated_at: String = record.get("updated_at");
+
+            // ✅ Convertir les dates en String pour SQLite
+            let date_debut: DateTime<Utc> = record.get("date_debut");
+            let date_debut_str = date_debut.to_rfc3339();
+            
+            let date_debut_periode: Option<DateTime<Utc>> = record.get("date_debut_periode");
+            let date_debut_periode_str = date_debut_periode.map(|d| d.to_rfc3339());
+            
+            let date_fin_periode: Option<DateTime<Utc>> = record.get("date_fin_periode");
+            let date_fin_periode_str = date_fin_periode.map(|d| d.to_rfc3339());
+            
+            let date_prochain_paiement: Option<DateTime<Utc>> = record.get("date_prochain_paiement");
+            let date_prochain_paiement_str = date_prochain_paiement.map(|d| d.to_rfc3339());
+            
+            let date_fin: Option<DateTime<Utc>> = record.get("date_fin");
+            let date_fin_str = date_fin.map(|d| d.to_rfc3339());
+            
+            let date_annulation: Option<DateTime<Utc>> = record.get("date_annulation");
+            let date_annulation_str = date_annulation.map(|d| d.to_rfc3339());
+
+            let created_at: DateTime<Utc> = record.get("created_at");
+            let created_at_str = created_at.to_rfc3339();
+            
+            let updated_at: DateTime<Utc> = record.get("updated_at");
+            let updated_at_str = updated_at.to_rfc3339();
+
+            let now = chrono::Utc::now().to_rfc3339();
 
             let exists = sqlx::query_scalar::<_, i64>(
                 "SELECT 1 FROM abonnements WHERE abonnement_id = ?"
@@ -792,8 +911,6 @@ impl SyncEngine {
             .fetch_optional(&self.local)
             .await?
             .is_some();
-
-            let now = chrono::Utc::now().to_rfc3339();
 
             if exists {
                 sqlx::query(
@@ -833,17 +950,17 @@ impl SyncEngine {
                 .bind(montant_remise)
                 .bind(montant_final)
                 .bind(&devise)
-                .bind(&date_debut)
-                .bind(&date_debut_periode)
-                .bind(&date_fin_periode)
-                .bind(&date_prochain_paiement)
-                .bind(&date_fin)
-                .bind(&date_annulation)
+                .bind(&date_debut_str)
+                .bind(&date_debut_periode_str)
+                .bind(&date_fin_periode_str)
+                .bind(&date_prochain_paiement_str)
+                .bind(&date_fin_str)
+                .bind(&date_annulation_str)
                 .bind(&statut)
                 .bind(&statut_renouvellement)
                 .bind(renouvellement_auto)
                 .bind(&metadata)
-                .bind(&updated_at)
+                .bind(&updated_at_str)
                 .bind(&now)
                 .bind(&abonnement_id)
                 .execute(&self.local)
@@ -871,18 +988,18 @@ impl SyncEngine {
                 .bind(montant_remise)
                 .bind(montant_final)
                 .bind(&devise)
-                .bind(&date_debut)
-                .bind(&date_debut_periode)
-                .bind(&date_fin_periode)
-                .bind(&date_prochain_paiement)
-                .bind(&date_fin)
-                .bind(&date_annulation)
+                .bind(&date_debut_str)
+                .bind(&date_debut_periode_str)
+                .bind(&date_fin_periode_str)
+                .bind(&date_prochain_paiement_str)
+                .bind(&date_fin_str)
+                .bind(&date_annulation_str)
                 .bind(&statut)
                 .bind(&statut_renouvellement)
                 .bind(renouvellement_auto)
                 .bind(&metadata)
-                .bind(&created_at)
-                .bind(&updated_at)
+                .bind(&created_at_str)
+                .bind(&updated_at_str)
                 .bind(1)
                 .bind(&now)
                 .execute(&self.local)

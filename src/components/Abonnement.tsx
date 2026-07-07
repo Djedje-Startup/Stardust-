@@ -1,4 +1,4 @@
-// Abonnements.tsx
+// frontend/src/components/Abonnements.tsx
 import { useState, useEffect } from 'react';
 import { 
   FiCreditCard, FiPlus, FiRefreshCw, FiDollarSign, 
@@ -11,15 +11,16 @@ import { BiBuildings } from 'react-icons/bi';
 import { invoke } from '@tauri-apps/api/core';
 
 // ================================================================
-// TYPES (à déplacer dans un fichier types/index.ts)
+// TYPES
 // ================================================================
 
 interface Abonnement {
   abonnement_id: string;
   id_etablissement: string;
+  nom_etablissement: string;  // ✅ AJOUTÉ - Nom déchiffré de l'établissement
   licence_id: string;
   offre_id?: string;
-  plan: 'BASIC' | 'PREMIUM' | 'ENTERPRISE';
+  plan: string;  // ✅ Changé de 'BASIC' | 'PREMIUM' | 'ENTERPRISE' à string
   duree: 'MENSUEL' | 'TRIMESTRIEL' | 'SEMESTRIEL' | 'ANNUEL' | 'A_VIE';
   montant_original: number;
   montant_remise: number;
@@ -59,11 +60,7 @@ interface AbonnementStats {
   suspendu: number;
   expire: number;
   annule: number;
-  plans: {
-    basic: number;
-    premium: number;
-    enterprise: number;
-  };
+  plans: Record<string, number>;  // ✅ Changé pour être dynamique
 }
 
 interface StatusBadgeProps {
@@ -147,13 +144,19 @@ function getStatusConfig(status: Abonnement['statut']) {
   return configs[status] || configs['ACTIF'];
 }
 
-function getPlanConfig(plan: Abonnement['plan']) {
-  const configs = {
-    'BASIC': { bg: 'bg-[#1c2330]', text: 'text-[#484f58]', border: 'border-[#21262d]', icon: FiCreditCard },
-    'PREMIUM': { bg: 'bg-[rgba(57,211,83,0.15)]', text: 'text-[#39d353]', border: 'border-[rgba(57,211,83,0.3)]', icon: FiTrendingUp },
-    'ENTERPRISE': { bg: 'bg-[rgba(56,139,253,0.15)]', text: 'text-[#388bfd]', border: 'border-[rgba(56,139,253,0.3)]', icon: BiBuildings }
-  };
-  return configs[plan] || configs['BASIC'];
+// ✅ Fonction pour obtenir la config du plan (dynamique)
+function getPlanConfig(plan: string) {
+  const lowerPlan = plan.toLowerCase();
+  if (lowerPlan === 'basic' || lowerPlan === 'basique') {
+    return { bg: 'bg-[#1c2330]', text: 'text-[#484f58]', border: 'border-[#21262d]', icon: FiCreditCard };
+  }
+  if (lowerPlan === 'premium') {
+    return { bg: 'bg-[rgba(57,211,83,0.15)]', text: 'text-[#39d353]', border: 'border-[rgba(57,211,83,0.3)]', icon: FiTrendingUp };
+  }
+  if (lowerPlan === 'gold' || lowerPlan === 'enterprise') {
+    return { bg: 'bg-[rgba(56,139,253,0.15)]', text: 'text-[#388bfd]', border: 'border-[rgba(56,139,253,0.3)]', icon: BiBuildings };
+  }
+  return { bg: 'bg-[#1c2330]', text: 'text-[#484f58]', border: 'border-[#21262d]', icon: FiCreditCard };
 }
 
 function getDureeLabel(duree: Abonnement['duree']): string {
@@ -183,7 +186,7 @@ function StatusBadge({ status }: StatusBadgeProps) {
   );
 }
 
-function PlanBadge({ plan }: { plan: Abonnement['plan'] }) {
+function PlanBadge({ plan }: { plan: string }) {
   const config = getPlanConfig(plan);
   const Icon = config.icon;
 
@@ -234,11 +237,11 @@ function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement
       <div className="p-4 border-b border-[#21262d] flex items-start justify-between">
         <div className="flex gap-3">
           <div className="w-10 h-10 bg-[#1c2330] border border-[#21262d] flex items-center justify-center font-semibold text-base text-[#388bfd] transition-all duration-200">
-            {subscription.id_etablissement?.charAt(0) || '?'}
+            {subscription.nom_etablissement?.charAt(0) || '?'}  {/* ✅ Utiliser le nom */}
           </div>
           <div>
             <h3 className="text-[15px] font-semibold mb-1">
-              {subscription.id_etablissement}
+              {subscription.nom_etablissement || 'Établissement inconnu'}  {/* ✅ Afficher le nom */}
             </h3>
             <div className="flex items-center gap-1.5 flex-wrap">
               <PlanBadge plan={subscription.plan} />
@@ -423,18 +426,14 @@ export default function Abonnements({ onNotify }: AbonnementsProps) {
     loadData();
   }, []);
 
-  // Calcul des statistiques locales (fallback si stats est null)
+  // ✅ Calcul des statistiques locales (fallback si stats est null)
   const localStats = stats || {
     total: subscriptions.length,
     actif: subscriptions.filter(s => s.statut === 'ACTIF').length,
     suspendu: subscriptions.filter(s => s.statut === 'SUSPENDU').length,
     expire: subscriptions.filter(s => s.statut === 'EXPIRE').length,
     annule: subscriptions.filter(s => s.statut === 'ANNULE').length,
-    plans: {
-      basic: subscriptions.filter(s => s.plan === 'BASIC').length,
-      premium: subscriptions.filter(s => s.plan === 'PREMIUM').length,
-      enterprise: subscriptions.filter(s => s.plan === 'ENTERPRISE').length,
-    }
+    plans: {}
   };
 
   // MRR (revenu mensuel récurrent)
@@ -442,9 +441,9 @@ export default function Abonnements({ onNotify }: AbonnementsProps) {
     .filter(s => s.statut === 'ACTIF')
     .reduce((acc, s) => acc + s.montant_final, 0);
 
-  // Filtrage des abonnements
+  // ✅ Filtrage des abonnements (recherche par nom d'établissement)
   const filteredSubscriptions = subscriptions.filter(sub => {
-    const matchesSearch = sub.id_etablissement.toLowerCase().includes(searchTerm.toLowerCase());
+    const matchesSearch = sub.nom_etablissement?.toLowerCase().includes(searchTerm.toLowerCase()) || false;
     const matchesStatus = filterStatus === 'all' || sub.statut === filterStatus;
     const matchesPlan = filterPlan === 'all' || sub.plan === filterPlan;
     return matchesSearch && matchesStatus && matchesPlan;
@@ -643,9 +642,10 @@ export default function Abonnements({ onNotify }: AbonnementsProps) {
               onChange={(e) => setFilterPlan(e.target.value)}
             >
               <option value="all">Tous les plans</option>
-              <option value="BASIC">Basic</option>
-              <option value="PREMIUM">Premium</option>
-              <option value="ENTERPRISE">Enterprise</option>
+              <option value="Basic">Basic</option>
+              <option value="Premium">Premium</option>
+              <option value="Gold">Gold</option>
+              <option value="Enterprise">Enterprise</option>
             </select>
           </div>
         </div>
