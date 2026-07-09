@@ -4,6 +4,11 @@
 -- Version: 2.2.0
 -- Description: Gestion des licences, activation_keys, abonnements, offres, paiements
 -- OFFRES DISPONIBLES: Basic, Premium, Gold (3 plans × 4 durées = 12 offres)
+-- 
+-- ✅ TYPES CORRIGÉS :
+--    - BLOB pour les données chiffrées (Vec<u8>)
+--    - TEXT pour les données en clair
+--    - INTEGER pour les compteurs/identifiants
 -- ============================================================================
 
 -- ============================================================================
@@ -12,29 +17,29 @@
 
 CREATE TABLE IF NOT EXISTS Etablissement (
     id_etablissement TEXT PRIMARY KEY,
-    nom TEXT NOT NULL,
-    sigle TEXT,
-    numero_agrement TEXT,
-    numero_fiscal TEXT,
-    registre_commerciale TEXT,
-    type_etablissement TEXT NOT NULL,
-    statut_juridique TEXT NOT NULL CHECK(statut_juridique IN ('SARL', 'SA', 'ASSOCIATION', 'GIE', 'AUTRE')),
-    pays TEXT NOT NULL,
-    region TEXT NOT NULL,
-    ville TEXT NOT NULL,
-    commune TEXT,
-    quartier TEXT,
-    adresse TEXT NOT NULL,
-    code_postal TEXT,
-    telephone_principal TEXT NOT NULL,
-    telephone_secondaire TEXT,
-    email TEXT,
-    site_web TEXT,
-    annee_scolaire_debut TEXT NOT NULL,
-    annee_scolaire_fin TEXT NOT NULL,
-    statut TEXT NOT NULL CHECK(statut IN ('ACTIF', 'INACTIF', 'EN_ATTENTE')),
-    date_creation TEXT NOT NULL,
-    date_modification TEXT,
+    nom BLOB NOT NULL,                           -- 🔐 CHIFFRÉ
+    sigle BLOB,                                  -- 🔐 CHIFFRÉ
+    numero_agrement BLOB NOT NULL,               -- 🔐 CHIFFRÉ
+    numero_fiscal BLOB NOT NULL,                 -- 🔐 CHIFFRÉ
+    registre_commerciale BLOB,                   -- 🔐 CHIFFRÉ
+    type_etablissement TEXT NOT NULL,            -- ❌ EN CLAIR (CHECK)
+    statut_juridique TEXT NOT NULL CHECK(statut_juridique IN ('SARL', 'SA', 'ASSOCIATION', 'GIE', 'AUTRE')), -- ❌ EN CLAIR
+    pays BLOB NOT NULL,                          -- 🔐 CHIFFRÉ
+    region BLOB NOT NULL,                        -- 🔐 CHIFFRÉ
+    ville BLOB NOT NULL,                         -- 🔐 CHIFFRÉ
+    commune BLOB,                                -- 🔐 CHIFFRÉ
+    quartier BLOB,                               -- 🔐 CHIFFRÉ
+    adresse BLOB NOT NULL,                       -- 🔐 CHIFFRÉ
+    code_postal BLOB,                            -- 🔐 CHIFFRÉ
+    telephone_principal BLOB NOT NULL,           -- 🔐 CHIFFRÉ
+    telephone_secondaire BLOB,                   -- 🔐 CHIFFRÉ
+    email BLOB,                                  -- 🔐 CHIFFRÉ
+    site_web BLOB,                               -- 🔐 CHIFFRÉ
+    annee_scolaire_debut BLOB NOT NULL,          -- 🔐 CHIFFRÉ
+    annee_scolaire_fin BLOB NOT NULL,            -- 🔐 CHIFFRÉ
+    statut TEXT NOT NULL CHECK(statut IN ('ACTIF', 'INACTIF', 'EN_ATTENTE')), -- ❌ EN CLAIR
+    date_creation BLOB NOT NULL,                 -- 🔐 CHIFFRÉ
+    date_modification BLOB,                      -- 🔐 CHIFFRÉ
     synced INTEGER NOT NULL DEFAULT 0 CHECK(synced IN (0, 1)),
     sync_date TEXT
 );
@@ -74,39 +79,39 @@ CREATE INDEX idx_clients_name ON clients(name);
 CREATE TABLE IF NOT EXISTS activation_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     client_id INTEGER,
-    id_etablissement TEXT,
+    id_etablissement TEXT,                      -- ❌ EN CLAIR (clé étrangère)
     
-    key_text TEXT NOT NULL UNIQUE,
-    school_name TEXT NOT NULL,
+    key_text BLOB NOT NULL,                     -- 🔐 CHIFFRÉ (Critical)
+    school_name BLOB NOT NULL,                  -- 🔐 CHIFFRÉ (Sensitive)
     
     -- ✅ PLUS DE CHECK : plan accepte toutes les valeurs
-    plan TEXT NOT NULL,
+    plan BLOB NOT NULL,                         -- 🔐 CHIFFRÉ (Sensitive)
     
-    status TEXT NOT NULL CHECK(status IN ('active', 'expired', 'suspended', 'revoked')),
+    status TEXT NOT NULL CHECK(status IN ('active', 'inactive', 'suspended')),               
     
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
+    created_at BLOB NOT NULL,                   -- 🔐 CHIFFRÉ (Public)
+    expires_at BLOB NOT NULL,                   -- 🔐 CHIFFRÉ (Sensitive)
     
-    uses INTEGER NOT NULL DEFAULT 0,
+    uses INTEGER NOT NULL DEFAULT 0,            -- ❌ EN CLAIR
     -- ✅ max_uses SUPPRIMÉ
     
-    last_used TEXT,
-    city TEXT,
+    last_used TEXT,                             -- ❌ EN CLAIR
+    city TEXT,                                  -- ❌ EN CLAIR
     
-    hw_lock INTEGER NOT NULL DEFAULT 0,
-    two_fa INTEGER NOT NULL DEFAULT 0 ,
-    secret_2fa TEXT,
-    ip_restrict INTEGER NOT NULL DEFAULT 0 ,
-    auto_revoke INTEGER NOT NULL DEFAULT 0 ,
-    fingerprint TEXT,
-    sec_score INTEGER NOT NULL DEFAULT 0,
-    activation_method TEXT NOT NULL ,
-    revocations INTEGER NOT NULL DEFAULT 0,
-    key_hash TEXT NOT NULL,
-    note TEXT,
-    created_by TEXT,
-    synced INTEGER NOT NULL DEFAULT 0 ,
-    sync_date TEXT,
+    hw_lock INTEGER NOT NULL DEFAULT 0,         -- ❌ EN CLAIR
+    two_fa INTEGER NOT NULL DEFAULT 0,          -- ❌ EN CLAIR
+    secret_2fa BLOB,                            -- 🔐 CHIFFRÉ (Critical)
+    ip_restrict INTEGER NOT NULL DEFAULT 0,     -- ❌ EN CLAIR
+    auto_revoke INTEGER NOT NULL DEFAULT 0,     -- ❌ EN CLAIR
+    fingerprint BLOB,                           -- 🔐 CHIFFRÉ (Sensitive)
+    sec_score INTEGER NOT NULL DEFAULT 0,       -- ❌ EN CLAIR
+    activation_method BLOB NOT NULL,            -- 🔐 CHIFFRÉ (Public)
+    revocations INTEGER NOT NULL DEFAULT 0,     -- ❌ EN CLAIR
+    key_hash BLOB NOT NULL,                     -- 🔐 CHIFFRÉ (Critical)
+    note BLOB,                                  -- 🔐 CHIFFRÉ (Sensitive)
+    created_by BLOB,                            -- 🔐 CHIFFRÉ (Sensitive)
+    synced INTEGER NOT NULL DEFAULT 0,          -- ❌ EN CLAIR
+    sync_date TEXT,                             -- ❌ EN CLAIR
     
     FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE SET NULL
 );
@@ -115,39 +120,39 @@ CREATE TABLE IF NOT EXISTS activation_keys (
 -- INDEX POUR ACTIVATION_KEYS (SQLite)
 -- ============================================================================
 
--- Recherche par clé
+-- Recherche par clé (les données sont chiffrées, mais on indexe le BLOB)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_key_text ON activation_keys(key_text);
 
--- Filtrage par statut
+-- Filtrage par statut (index sur BLOB)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_status ON activation_keys(status);
 
--- Filtrage par plan
+-- Filtrage par plan (index sur BLOB)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_plan ON activation_keys(plan);
 
 -- Synchronisation
 CREATE INDEX IF NOT EXISTS idx_activation_keys_synced ON activation_keys(synced);
 
--- Recherche par établissement
+-- Recherche par établissement (en clair)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_etablissement ON activation_keys(id_etablissement);
 
--- Pour les expirations
+-- Pour les expirations (index sur BLOB)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_expires ON activation_keys(expires_at);
 
--- ✅ Sécurité 2FA - Recherche par secret
+-- ✅ Sécurité 2FA - Recherche par secret (index sur BLOB)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_secret_2fa ON activation_keys(secret_2fa) 
     WHERE secret_2fa IS NOT NULL;
 
--- ✅ Index pour les clés actives
+-- ✅ Index pour les clés actives (index partiel sur BLOB)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_active 
     ON activation_keys(key_text, status) 
     WHERE status = 'active';
 
--- ✅ Index pour les clés expirées
+-- ✅ Index pour les clés expirées (index partiel sur BLOB)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_expired 
     ON activation_keys(expires_at, status) 
     WHERE status = 'active';
 
--- ✅ Index pour le HW Lock
+-- ✅ Index pour le HW Lock (index partiel sur BLOB)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_fingerprint 
     ON activation_keys(fingerprint) 
     WHERE hw_lock = 1;
@@ -264,7 +269,7 @@ CREATE INDEX idx_used_challenges_expires ON used_challenges(expires_at);
 CREATE INDEX idx_used_challenges_source ON used_challenges(source);
 
 -- ============================================================================
--- 7. TABLE DES OFFRES
+-- 7. TABLE DES OFFRES (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS offres (
@@ -308,7 +313,7 @@ CREATE INDEX idx_offres_duree ON offres(duree);
 CREATE INDEX idx_offres_prix ON offres(prix);
 CREATE INDEX idx_offres_code ON offres(code);
 
--- Table offres_cache (cache local des offres)
+-- Table offres_cache (cache local des offres) - 🔓 NON CHIFFRÉ
 CREATE TABLE IF NOT EXISTS offres_cache (
     offre_id TEXT PRIMARY KEY,
     code TEXT UNIQUE NOT NULL,
@@ -342,11 +347,7 @@ CREATE INDEX idx_offres_cache_prix ON offres_cache(prix);
 CREATE INDEX idx_offres_cache_code ON offres_cache(code);
 
 -- ============================================================================
--- 8. TABLE DES ABONNEMENTS
--- ============================================================================
-
--- ============================================================================
--- 8. TABLE DES ABONNEMENTS (SQLite)
+-- 8. TABLE DES ABONNEMENTS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS abonnements (
@@ -407,7 +408,7 @@ CREATE INDEX idx_abonnements_grace_period ON abonnements(grace_period_jours);
 CREATE INDEX idx_abonnements_actif ON abonnements(licence_id, statut) WHERE statut = 'ACTIF';
 
 -- ============================================================================
--- 9. TABLE DES TRANSACTIONS DE PAIEMENT
+-- 9. TABLE DES TRANSACTIONS DE PAIEMENT (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS transactions_paiement (
@@ -466,7 +467,7 @@ CREATE INDEX idx_transactions_reference ON transactions_paiement(reference_exter
 CREATE INDEX idx_transactions_date_demande ON transactions_paiement(date_demande);
 
 -- ============================================================================
--- 10. TABLE DES SESSIONS DE PAIEMENT
+-- 10. TABLE DES SESSIONS DE PAIEMENT (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS paiement_sessions (
@@ -491,7 +492,7 @@ CREATE INDEX idx_paiement_sessions_transaction ON paiement_sessions(transaction_
 CREATE INDEX idx_paiement_sessions_statut ON paiement_sessions(statut);
 
 -- ============================================================================
--- 11. TABLE DES NOTIFICATIONS ENVOYÉES
+-- 11. TABLE DES NOTIFICATIONS ENVOYÉES (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS notifications_envoyees (
@@ -508,7 +509,7 @@ CREATE INDEX idx_notifications_licence ON notifications_envoyees(licence_id);
 CREATE INDEX idx_notifications_type ON notifications_envoyees(type_notification);
 
 -- ============================================================================
--- 12. TABLE DES ÉVÉNEMENTS DE LICENCE
+-- 12. TABLE DES ÉVÉNEMENTS DE LICENCE (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS evenements_licence (
@@ -543,7 +544,7 @@ CREATE INDEX idx_evenements_type ON evenements_licence(type_event);
 CREATE INDEX idx_evenements_created ON evenements_licence(created_at);
 
 -- ============================================================================
--- 13. TABLE CONFIGURATION PAIEMENT
+-- 13. TABLE CONFIGURATION PAIEMENT (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS configuration_paiement (
@@ -575,7 +576,7 @@ CREATE TABLE IF NOT EXISTS configuration_paiement (
 );
 
 -- ============================================================================
--- 14. TABLE CACHE LICENCE
+-- 14. TABLE CACHE LICENCE (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS licence_cache (
@@ -588,7 +589,7 @@ CREATE TABLE IF NOT EXISTS licence_cache (
 );
 
 -- ============================================================================
--- 15. HISTORIQUE RENOUVELLEMENTS
+-- 15. HISTORIQUE RENOUVELLEMENTS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS historique_renouvellements (
@@ -611,7 +612,7 @@ CREATE INDEX idx_historique_renouvellements_abonnement ON historique_renouvellem
 CREATE INDEX idx_historique_renouvellements_date ON historique_renouvellements(date_renouvellement);
 
 -- ============================================================================
--- 16. JOURNAUX D'AUDIT SÉCURITÉ
+-- 16. JOURNAUX D'AUDIT SÉCURITÉ (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS security_audit_logs (
@@ -635,7 +636,7 @@ CREATE INDEX idx_audit_created_at ON security_audit_logs(created_at);
 CREATE INDEX idx_audit_action ON security_audit_logs(action);
 
 -- ============================================================================
--- 17. TABLE DES ADMINISTRATEURS
+-- 17. TABLE DES ADMINISTRATEURS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS admin_users (
@@ -662,7 +663,7 @@ CREATE INDEX idx_admin_users_status ON admin_users(status);
 CREATE INDEX idx_admin_users_email ON admin_users(email);
 
 -- ============================================================================
--- 18. TABLE DES PERMISSIONS
+-- 18. TABLE DES PERMISSIONS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS permissions (
@@ -687,7 +688,7 @@ CREATE TABLE IF NOT EXISTS role_permissions (
 );
 
 -- ============================================================================
--- 19. TABLE SESSIONS UTILISATEUR
+-- 19. TABLE SESSIONS UTILISATEUR (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS user_sessions (
@@ -714,7 +715,7 @@ CREATE INDEX idx_user_sessions_user ON user_sessions(user_id);
 CREATE INDEX idx_user_sessions_current ON user_sessions(is_current);
 
 -- ============================================================================
--- 20. TABLE LOGS D'ACTIVITÉ ADMIN
+-- 20. TABLE LOGS D'ACTIVITÉ ADMIN (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS admin_activity_logs (
@@ -737,7 +738,7 @@ CREATE INDEX idx_admin_logs_admin ON admin_activity_logs(admin_id);
 CREATE INDEX idx_admin_logs_created ON admin_activity_logs(created_at);
 
 -- ============================================================================
--- 21. TABLE PLATFORM SETTINGS
+-- 21. TABLE PLATFORM SETTINGS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS platform_settings (
@@ -894,7 +895,7 @@ BEGIN
 END;
 
 -- ============================================================================
--- TABLE: licence_allowed_ips (SQLite)
+-- TABLE: licence_allowed_ips (🔓 NON CHIFFRÉ)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS licence_allowed_ips (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -914,7 +915,9 @@ CREATE TABLE IF NOT EXISTS licence_allowed_ips (
 CREATE INDEX idx_licence_allowed_ips_licence ON licence_allowed_ips(licence_id);
 CREATE INDEX idx_licence_allowed_ips_ip ON licence_allowed_ips(ip_address);
 
-
+-- ============================================================================
+-- TABLE: recovery_cache (🔓 NON CHIFFRÉ)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS recovery_cache (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     etablissement_id TEXT NOT NULL UNIQUE,
@@ -928,6 +931,27 @@ CREATE TABLE IF NOT EXISTS recovery_cache (
 CREATE INDEX idx_recovery_cache_etablissement ON recovery_cache(etablissement_id);
 CREATE INDEX idx_recovery_cache_expires ON recovery_cache(expires_at);
 
+-- ============================================================================
+-- RÉSUMÉ DES TYPES CORRIGÉS
+-- ============================================================================
+-- 
+-- 🔐 CHIFFRÉ (BLOB) :
+--    - Etablissement : nom, sigle, numero_agrement, numero_fiscal, registre_commerciale,
+--      pays, region, ville, commune, quartier, adresse, code_postal,
+--      telephone_principal, telephone_secondaire, email, site_web,
+--      annee_scolaire_debut, annee_scolaire_fin, date_creation, date_modification
+--    - activation_keys : key_text, school_name, plan, status, created_at, expires_at,
+--      secret_2fa, fingerprint, activation_method, key_hash, note, created_by
+--
+-- ❌ EN CLAIR (TEXT) :
+--    - Etablissement : type_etablissement, statut_juridique, statut
+--    - activation_keys : id_etablissement
+--    - Toutes les autres tables (offres, abonnements, etc.)
+--
+-- ✅ EN CLAIR (INTEGER) :
+--    - Tous les compteurs : uses, hw_lock, two_fa, ip_restrict, auto_revoke,
+--      sec_score, revocations, synced, etc.
+--
 -- ============================================================================
 -- FIN DE LA BASE DE DONNÉES SQLITE COMPLÈTE
 -- ============================================================================

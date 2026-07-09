@@ -4,7 +4,9 @@
 use Stardust::run;
 
 fn main() {
+    
     run();
+
 }
 
 // sqlx migrate run --source migrations/sqlite --database-url sqlite://../Stardust.sqlite

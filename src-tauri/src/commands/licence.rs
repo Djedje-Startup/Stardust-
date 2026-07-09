@@ -1,4 +1,4 @@
-// src/commands/licence.rs - AVEC CHIFFREMENT ET NORMALISATION (CORRIGÉ)
+// src/commands/licence.rs - AVEC CHIFFREMENT ET NORMALISATION (CORRIGÉ - BUG DOUBLE ÉTABLISSEMENT FIXÉ)
 
 use tauri::command;
 use serde_json::{json, Value};
@@ -283,7 +283,7 @@ pub async fn get_licence_by_id(
 }
 
 // ================================================================
-// CREATE LICENCE
+// CREATE LICENCE - CORRIGÉ (BUG DOUBLE ÉTABLISSEMENT FIXÉ)
 // ================================================================
 
 #[command]
@@ -341,7 +341,10 @@ pub async fn create_licence(
     // ✅ Créer l'établissement AVEC normalisation + chiffrement
     let etablissement = create_or_get_etablissement(&pool, &etablissement_info, &key_manager).await?;
 
-    // ✅ Créer la licence
+    // ✅ CORRECTION CRITIQUE : Mettre à jour data_upper.id_etablissement avec l'ID réel utilisé
+    data_upper.id_etablissement = Some(etablissement.id_etablissement.clone());
+
+    // ✅ Créer la licence avec le bon ID d'établissement
     let activation_key = match service.create_licence(data_upper).await {
         Ok(key) => {
             info!("✅ CLÉ D'ACTIVATION CREATED: {}", key.key_text);

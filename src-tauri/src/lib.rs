@@ -285,4 +285,5 @@ async fn get_app_status() -> Result<serde_json::Value, String> {
             "etablissements": true
         }
     }))
+    
 }

@@ -4,6 +4,11 @@
 -- Version: 2.2.0
 -- Description: Gestion des licences, activation_keys, abonnements, offres, paiements
 -- OFFRES DISPONIBLES: Basic, Premium, Gold (3 plans × 4 durées = 12 offres)
+--
+-- ✅ TYPES CORRIGÉS :
+--    - BYTEA pour les données chiffrées (Vec<u8>)
+--    - TEXT pour les données en clair
+--    - INTEGER pour les compteurs/identifiants
 -- ============================================================================
 
 -- ============================================================================
@@ -26,29 +31,29 @@ $$ LANGUAGE plpgsql;
 -- TABLE: Etablissement (pour synchronisation avec Surya)
 CREATE TABLE IF NOT EXISTS Etablissement (
     id_etablissement UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    nom TEXT NOT NULL,
-    sigle TEXT,
-    numero_agrement TEXT,
-    numero_fiscal TEXT,
-    registre_commerciale TEXT,
-    type_etablissement TEXT NOT NULL ,
-    statut_juridique TEXT NOT NULL CHECK(statut_juridique IN ('SARL', 'SA', 'ASSOCIATION', 'GIE', 'AUTRE')),
-    pays TEXT NOT NULL,
-    region TEXT NOT NULL,
-    ville TEXT NOT NULL,
-    commune TEXT,
-    quartier TEXT,
-    adresse TEXT NOT NULL,
-    code_postal TEXT,
-    telephone_principal TEXT NOT NULL,
-    telephone_secondaire TEXT,
-    email TEXT,
-    site_web TEXT,
-    annee_scolaire_debut TEXT NOT NULL,
-    annee_scolaire_fin TEXT NOT NULL,
-    statut TEXT NOT NULL CHECK(statut IN ('ACTIF', 'INACTIF', 'EN_ATTENTE')),
-    date_creation TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    date_modification TIMESTAMPTZ,
+    nom BYTEA NOT NULL,                          -- 🔐 CHIFFRÉ
+    sigle BYTEA,                                 -- 🔐 CHIFFRÉ
+    numero_agrement BYTEA NOT NULL,              -- 🔐 CHIFFRÉ
+    numero_fiscal BYTEA NOT NULL,                -- 🔐 CHIFFRÉ
+    registre_commerciale BYTEA,                  -- 🔐 CHIFFRÉ
+    type_etablissement TEXT NOT NULL,            -- ❌ EN CLAIR (CHECK)
+    statut_juridique TEXT NOT NULL CHECK(statut_juridique IN ('SARL', 'SA', 'ASSOCIATION', 'GIE', 'AUTRE')), -- ❌ EN CLAIR
+    pays BYTEA NOT NULL,                         -- 🔐 CHIFFRÉ
+    region BYTEA NOT NULL,                       -- 🔐 CHIFFRÉ
+    ville BYTEA NOT NULL,                        -- 🔐 CHIFFRÉ
+    commune BYTEA,                               -- 🔐 CHIFFRÉ
+    quartier BYTEA,                              -- 🔐 CHIFFRÉ
+    adresse BYTEA NOT NULL,                      -- 🔐 CHIFFRÉ
+    code_postal BYTEA,                           -- 🔐 CHIFFRÉ
+    telephone_principal BYTEA NOT NULL,          -- 🔐 CHIFFRÉ
+    telephone_secondaire BYTEA,                  -- 🔐 CHIFFRÉ
+    email BYTEA,                                 -- 🔐 CHIFFRÉ
+    site_web BYTEA,                              -- 🔐 CHIFFRÉ
+    annee_scolaire_debut BYTEA NOT NULL,         -- 🔐 CHIFFRÉ
+    annee_scolaire_fin BYTEA NOT NULL,           -- 🔐 CHIFFRÉ
+    statut TEXT NOT NULL CHECK(statut IN ('ACTIF', 'INACTIF', 'EN_ATTENTE')), -- ❌ EN CLAIR
+    date_creation BYTEA NOT NULL,                -- 🔐 CHIFFRÉ
+    date_modification BYTEA,                     -- 🔐 CHIFFRÉ
     synced INTEGER NOT NULL DEFAULT 0 CHECK(synced IN (0, 1)),
     sync_date TIMESTAMPTZ
 );
@@ -64,7 +69,7 @@ CREATE TRIGGER trg_etablissement_update_timestamp
     FOR EACH ROW
     EXECUTE FUNCTION update_timestamp();
 
--- TABLE: clients
+-- TABLE: clients (🔓 NON CHIFFRÉ)
 CREATE TABLE IF NOT EXISTS clients (
     id SERIAL PRIMARY KEY,
     name TEXT NOT NULL,
@@ -94,41 +99,40 @@ CREATE TRIGGER trg_clients_update_timestamp
 -- 2. TABLE DES CLÉS D'ACTIVATION (SANS max_uses)
 -- ============================================================================
 
+-- ============================================================================
+-- TABLE DES CLÉS D'ACTIVATION - VERSION CORRIGÉE (BIGSERIAL)
+-- ============================================================================
+
 CREATE TABLE IF NOT EXISTS activation_keys (
-    id SERIAL PRIMARY KEY,
+    id BIGSERIAL PRIMARY KEY,
     client_id INTEGER REFERENCES clients(id) ON DELETE SET NULL,
     id_etablissement UUID REFERENCES Etablissement(id_etablissement) ON DELETE SET NULL ON UPDATE CASCADE,
     
-    key_text TEXT NOT NULL UNIQUE,
-    school_name TEXT NOT NULL,
-    
-    -- ✅ PLUS DE CHECK : plan accepte toutes les valeurs
-    plan TEXT NOT NULL,
-    
+    key_text BYTEA NOT NULL UNIQUE,
+    school_name BYTEA NOT NULL,
+    plan BYTEA NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('active', 'expired', 'suspended', 'revoked')),
+    created_at BYTEA NOT NULL,
+    expires_at BYTEA NOT NULL,
     
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    expires_at TIMESTAMPTZ NOT NULL,
-    
-    uses INTEGER NOT NULL DEFAULT 0,
-    -- ✅ max_uses SUPPRIMÉ
+    uses BIGINT NOT NULL DEFAULT 0,              -- ✅ CORRIGÉ : BIGINT
     
     last_used TIMESTAMPTZ,
     city TEXT,
     
-    hw_lock INTEGER NOT NULL DEFAULT 0,
-    two_fa INTEGER NOT NULL DEFAULT 0,
-    secret_2fa TEXT,
-    ip_restrict INTEGER NOT NULL DEFAULT 0,
-    auto_revoke INTEGER NOT NULL DEFAULT 0,
-    fingerprint TEXT,
-    sec_score INTEGER NOT NULL DEFAULT 0,
-    activation_method TEXT NOT NULL ,
-    revocations INTEGER NOT NULL DEFAULT 0,
-    key_hash TEXT NOT NULL,
-    note TEXT,
-    created_by TEXT,
-    synced INTEGER NOT NULL DEFAULT 0,
+    hw_lock BIGINT NOT NULL DEFAULT 0,           -- ✅ CORRIGÉ : BIGINT
+    two_fa BIGINT NOT NULL DEFAULT 0,            -- ✅ CORRIGÉ : BIGINT
+    secret_2fa BYTEA,
+    ip_restrict BIGINT NOT NULL DEFAULT 0,       -- ✅ CORRIGÉ : BIGINT
+    auto_revoke BIGINT NOT NULL DEFAULT 0,       -- ✅ CORRIGÉ : BIGINT
+    fingerprint BYTEA,
+    sec_score BIGINT NOT NULL DEFAULT 0,         -- ✅ CORRIGÉ : BIGINT
+    activation_method BYTEA NOT NULL,
+    revocations BIGINT NOT NULL DEFAULT 0,       -- ✅ CORRIGÉ : BIGINT
+    key_hash BYTEA NOT NULL,
+    note BYTEA,
+    created_by BYTEA,
+    synced BIGINT NOT NULL DEFAULT 0,            -- ✅ CORRIGÉ : BIGINT
     sync_date TIMESTAMPTZ
 );
 
@@ -136,39 +140,39 @@ CREATE TABLE IF NOT EXISTS activation_keys (
 -- INDEX POUR ACTIVATION_KEYS (PostgreSQL)
 -- ============================================================================
 
--- Recherche par clé (requête la plus fréquente)
+-- Recherche par clé (index sur BYTEA)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_key_text ON activation_keys(key_text);
 
--- Filtrage par statut
+-- Filtrage par statut (index sur BYTEA)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_status ON activation_keys(status);
 
--- Filtrage par plan
+-- Filtrage par plan (index sur BYTEA)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_plan ON activation_keys(plan);
 
 -- Synchronisation
 CREATE INDEX IF NOT EXISTS idx_activation_keys_synced ON activation_keys(synced);
 
--- Recherche par établissement
+-- Recherche par établissement (en clair)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_etablissement ON activation_keys(id_etablissement);
 
--- Pour les expirations
+-- Pour les expirations (index sur BYTEA)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_expires ON activation_keys(expires_at);
 
--- ✅ Sécurité 2FA - Recherche par secret
+-- ✅ Sécurité 2FA - Recherche par secret (index sur BYTEA)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_secret_2fa ON activation_keys(secret_2fa) 
     WHERE secret_2fa IS NOT NULL;
 
--- ✅ Index composite pour les recherches de licence active
+-- ✅ Index composite pour les recherches de licence active (index sur BYTEA)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_active 
     ON activation_keys(key_text, status) 
     WHERE status = 'active';
 
--- ✅ Index pour les clés expirées
+-- ✅ Index pour les clés expirées (index partiel sur BYTEA)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_expired 
     ON activation_keys(expires_at, status) 
     WHERE status = 'active';
 
--- ✅ Index pour le HW Lock
+-- ✅ Index pour le HW Lock (index sur BYTEA)
 CREATE INDEX IF NOT EXISTS idx_activation_keys_fingerprint 
     ON activation_keys(fingerprint) 
     WHERE hw_lock = 1;
@@ -179,12 +183,12 @@ CREATE INDEX IF NOT EXISTS idx_activation_keys_fingerprint
 
 COMMENT ON TABLE activation_keys IS 'Clés d''activation avec sécurités avancées (HW Lock, 2FA, IP Restrict, Auto-revoke)';
 COMMENT ON COLUMN activation_keys.hw_lock IS 'Hardware Lock : lie la clé à l''empreinte matérielle de l''appareil';
-COMMENT ON COLUMN activation_keys.secret_2fa IS 'Secret TOTP pour l''authentification à deux facteurs (Google Authenticator)';
+COMMENT ON COLUMN activation_keys.secret_2fa IS 'Secret TOTP pour l''authentification à deux facteurs (Google Authenticator) - CHIFFRÉ';
 COMMENT ON COLUMN activation_keys.two_fa IS '2FA activée (1) ou désactivée (0)';
 COMMENT ON COLUMN activation_keys.ip_restrict IS 'Restriction IP activée (1) ou désactivée (0)';
 COMMENT ON COLUMN activation_keys.auto_revoke IS 'Révocation automatique activée (1) ou désactivée (0)';
 COMMENT ON COLUMN activation_keys.sec_score IS 'Score de sécurité (0-100) calculé automatiquement';
-COMMENT ON COLUMN activation_keys.fingerprint IS 'Empreinte de l''appareil pour le HW Lock';
+COMMENT ON COLUMN activation_keys.fingerprint IS 'Empreinte de l''appareil pour le HW Lock - CHIFFRÉ';
 
 CREATE TRIGGER trg_activation_keys_update_timestamp
     BEFORE UPDATE ON activation_keys
@@ -192,7 +196,7 @@ CREATE TRIGGER trg_activation_keys_update_timestamp
     EXECUTE FUNCTION update_timestamp();
 
 -- ============================================================================
--- 3. TABLE DES ÉVÉNEMENTS DES CLÉS D'ACTIVATION
+-- 3. TABLE DES ÉVÉNEMENTS DES CLÉS D'ACTIVATION (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS activation_key_events (
@@ -211,7 +215,7 @@ CREATE INDEX idx_key_events_key_id ON activation_key_events(activation_key_id);
 CREATE INDEX idx_key_events_time ON activation_key_events(event_time);
 
 -- ============================================================================
--- 4. TABLE DES LICENCES
+-- 4. TABLE DES LICENCES (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS licences (
@@ -255,7 +259,7 @@ CREATE TRIGGER trg_licences_update_timestamp
     EXECUTE FUNCTION update_timestamp();
 
 -- ============================================================================
--- 5. TABLE DES ACTIVATIONS APPAREILS
+-- 5. TABLE DES ACTIVATIONS APPAREILS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS activations_appareils (
@@ -284,7 +288,7 @@ CREATE INDEX idx_activations_identifiant ON activations_appareils(identifiant_un
 CREATE INDEX idx_activations_statut ON activations_appareils(statut);
 
 -- ============================================================================
--- 6. TABLE DES CHALLENGES (anti-rejeu)
+-- 6. TABLE DES CHALLENGES (anti-rejeu) (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS used_challenges (
@@ -305,7 +309,7 @@ CREATE INDEX idx_used_challenges_expires ON used_challenges(expires_at);
 CREATE INDEX idx_used_challenges_source ON used_challenges(source);
 
 -- ============================================================================
--- 7. TABLE DES OFFRES
+-- 7. TABLE DES OFFRES (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS offres (
@@ -355,7 +359,7 @@ CREATE TRIGGER trg_offres_update_timestamp
     EXECUTE FUNCTION update_timestamp();
 
 -- ============================================================================
--- 8. TABLE DES ABONNEMENTS (PostgreSQL)
+-- 8. TABLE DES ABONNEMENTS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS abonnements (
@@ -426,7 +430,7 @@ CREATE TRIGGER trg_abonnements_update_timestamp
     EXECUTE FUNCTION update_timestamp();
 
 -- ============================================================================
--- 9. TABLE DES TRANSACTIONS DE PAIEMENT
+-- 9. TABLE DES TRANSACTIONS DE PAIEMENT (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS transactions_paiement (
@@ -489,7 +493,7 @@ CREATE TRIGGER trg_transactions_update_timestamp
     EXECUTE FUNCTION update_timestamp();
 
 -- ============================================================================
--- 10. TABLE DES SESSIONS DE PAIEMENT
+-- 10. TABLE DES SESSIONS DE PAIEMENT (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS paiement_sessions (
@@ -513,7 +517,7 @@ CREATE INDEX idx_paiement_sessions_statut ON paiement_sessions(statut);
 CREATE INDEX idx_paiement_sessions_expiration ON paiement_sessions(date_expiration);
 
 -- ============================================================================
--- 11. TABLE DES NOTIFICATIONS ENVOYÉES
+-- 11. TABLE DES NOTIFICATIONS ENVOYÉES (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS notifications_envoyees (
@@ -528,7 +532,7 @@ CREATE INDEX idx_notifications_licence ON notifications_envoyees(licence_id);
 CREATE INDEX idx_notifications_type ON notifications_envoyees(type_notification);
 
 -- ============================================================================
--- 12. TABLE DES ÉVÉNEMENTS DE LICENCE
+-- 12. TABLE DES ÉVÉNEMENTS DE LICENCE (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS evenements_licence (
@@ -560,7 +564,7 @@ CREATE INDEX idx_evenements_type ON evenements_licence(type_event);
 CREATE INDEX idx_evenements_created ON evenements_licence(created_at);
 
 -- ============================================================================
--- 13. TABLE CONFIGURATION PAIEMENT
+-- 13. TABLE CONFIGURATION PAIEMENT (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS configuration_paiement (
@@ -597,7 +601,7 @@ CREATE TRIGGER trg_configuration_paiement_update_timestamp
     EXECUTE FUNCTION update_timestamp();
 
 -- ============================================================================
--- 14. TABLE CACHE LICENCE
+-- 14. TABLE CACHE LICENCE (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS licence_cache (
@@ -610,7 +614,7 @@ CREATE TABLE IF NOT EXISTS licence_cache (
 );
 
 -- ============================================================================
--- 15. HISTORIQUE RENOUVELLEMENTS
+-- 15. HISTORIQUE RENOUVELLEMENTS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS historique_renouvellements (
@@ -630,7 +634,7 @@ CREATE INDEX idx_historique_renouvellements_abonnement ON historique_renouvellem
 CREATE INDEX idx_historique_renouvellements_date ON historique_renouvellements(date_renouvellement);
 
 -- ============================================================================
--- 16. JOURNAUX D'AUDIT SÉCURITÉ
+-- 16. JOURNAUX D'AUDIT SÉCURITÉ (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS security_audit_logs (
@@ -652,7 +656,7 @@ CREATE INDEX idx_audit_created_at ON security_audit_logs(created_at);
 CREATE INDEX idx_audit_action ON security_audit_logs(action);
 
 -- ============================================================================
--- 17. TABLE DES ADMINISTRATEURS
+-- 17. TABLE DES ADMINISTRATEURS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS admin_users (
@@ -677,7 +681,7 @@ CREATE INDEX idx_admin_users_status ON admin_users(status);
 CREATE INDEX idx_admin_users_email ON admin_users(email);
 
 -- ============================================================================
--- 18. TABLE DES PERMISSIONS
+-- 18. TABLE DES PERMISSIONS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS permissions (
@@ -700,7 +704,7 @@ CREATE TABLE IF NOT EXISTS role_permissions (
 );
 
 -- ============================================================================
--- 19. TABLE SESSIONS UTILISATEUR
+-- 19. TABLE SESSIONS UTILISATEUR (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS user_sessions (
@@ -725,7 +729,7 @@ CREATE INDEX idx_user_sessions_user ON user_sessions(user_id);
 CREATE INDEX idx_user_sessions_current ON user_sessions(is_current);
 
 -- ============================================================================
--- 20. TABLE LOGS D'ACTIVITÉ ADMIN
+-- 20. TABLE LOGS D'ACTIVITÉ ADMIN (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS admin_activity_logs (
@@ -746,7 +750,7 @@ CREATE INDEX idx_admin_logs_admin ON admin_activity_logs(admin_id);
 CREATE INDEX idx_admin_logs_created ON admin_activity_logs(created_at);
 
 -- ============================================================================
--- 21. TABLE PLATFORM SETTINGS
+-- 21. TABLE PLATFORM SETTINGS (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS platform_settings (
@@ -958,7 +962,7 @@ INSERT INTO offres (code, nom, description, duree, prix, devise, fonctionnalites
  '{"users": 50, "storage": "100GB", "support": "24/7", "parents": true, "api": true, "analytics": true}', FALSE, 12);
 
 -- ============================================================================
--- TABLE: licence_allowed_ips
+-- TABLE: licence_allowed_ips (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS licence_allowed_ips (
@@ -979,7 +983,7 @@ CREATE INDEX idx_licence_allowed_ips_licence ON licence_allowed_ips(licence_id);
 CREATE INDEX idx_licence_allowed_ips_ip ON licence_allowed_ips(ip_address);
 
 -- ============================================================================
--- TABLE: recovery_otps
+-- TABLE: recovery_otps (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS recovery_otps (
@@ -993,7 +997,7 @@ CREATE TABLE IF NOT EXISTS recovery_otps (
 );
 
 -- ============================================================================
--- TABLE: recovery_attempts
+-- TABLE: recovery_attempts (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS recovery_attempts (
@@ -1006,7 +1010,7 @@ CREATE TABLE IF NOT EXISTS recovery_attempts (
 );
 
 -- ============================================================================
--- TABLE: recovery_logs
+-- TABLE: recovery_logs (🔓 NON CHIFFRÉ)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS recovery_logs (
@@ -1029,5 +1033,26 @@ CREATE INDEX idx_recovery_logs_etablissement ON recovery_logs(etablissement_id);
 CREATE INDEX idx_recovery_otps_expires ON recovery_otps(expires_at);
 
 -- ============================================================================
--- FIN DE LA BASE DE DONNÉES COMPLÈTE
+-- RÉSUMÉ DES TYPES CORRIGÉS
+-- ============================================================================
+-- 
+-- 🔐 CHIFFRÉ (BYTEA) :
+--    - Etablissement : nom, sigle, numero_agrement, numero_fiscal, registre_commerciale,
+--      pays, region, ville, commune, quartier, adresse, code_postal,
+--      telephone_principal, telephone_secondaire, email, site_web,
+--      annee_scolaire_debut, annee_scolaire_fin, date_creation, date_modification
+--    - activation_keys : key_text, school_name, plan, status, created_at, expires_at,
+--      secret_2fa, fingerprint, activation_method, key_hash, note, created_by
+--
+-- ❌ EN CLAIR (TEXT) :
+--    - Etablissement : type_etablissement, statut_juridique, statut
+--    - activation_keys : id_etablissement (UUID)
+--    - Toutes les autres tables (offres, abonnements, etc.)
+--
+-- ✅ EN CLAIR (INTEGER) :
+--    - Tous les compteurs : uses, hw_lock, two_fa, ip_restrict, auto_revoke,
+--      sec_score, revocations, synced, etc.
+--
+-- ============================================================================
+-- FIN DE LA BASE DE DONNÉES POSTGRESQL COMPLÈTE
 -- ============================================================================

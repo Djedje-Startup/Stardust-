@@ -1,4 +1,4 @@
-// src/services/licence_service.rs - AVEC CHIFFREMENT (CORRIGÉ - champs numériques en clair + EXPORT EN CLAIR)
+// src/services/licence_service.rs - VERSION CORRIGÉE (status et id_etablissement en clair)
 
 use sqlx::SqlitePool;
 use sqlx::Row;
@@ -78,7 +78,8 @@ impl LicenceService {
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            // ✅ status est maintenant en clair (String)
+            status: row.get::<String, _>("status"),
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -93,7 +94,8 @@ impl LicenceService {
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
             auto_revoke: row.get::<i64, _>("auto_revoke"),
@@ -111,11 +113,10 @@ impl LicenceService {
 
         info!("🔑 Challenge generated for licence {}: {}", licence_id, challenge);
 
-        // ✅ Utiliser la clé EN CLAIR pour la signature
         let licence_key_plain = activation_key.key_text.clone();
         
         let signature = self.crypto.sign_licence_data(
-            &licence_key_plain,  // ✅ EN CLAIR
+            &licence_key_plain,
             &format!("key_{}", licence_id),
             &expires_at,
             &challenge,
@@ -123,10 +124,9 @@ impl LicenceService {
 
         let public_key = self.crypto.get_public_key_base64()?;
 
-        // ✅ Le fichier de licence contient la clé EN CLAIR
         let licence_file = LicenceFile {
             licence_id: format!("key_{}", licence_id),
-            licence_key: licence_key_plain,  // ✅ EN CLAIR
+            licence_key: licence_key_plain,
             school_id: activation_key.school_name.clone(),
             plan: activation_key.plan.clone(),
             issued_at: Utc::now(),
@@ -145,7 +145,7 @@ impl LicenceService {
     }
 
     // ================================================================
-    // EXPORT AVEC ÉTABLISSEMENT (CORRIGÉ - clé en clair)
+    // EXPORT AVEC ÉTABLISSEMENT
     // ================================================================
 
     pub async fn export_licence_key_with_etablissement(
@@ -175,7 +175,8 @@ impl LicenceService {
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            // ✅ status est maintenant en clair (String)
+            status: row.get::<String, _>("status"),
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -190,7 +191,8 @@ impl LicenceService {
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
             auto_revoke: row.get::<i64, _>("auto_revoke"),
@@ -208,11 +210,10 @@ impl LicenceService {
 
         info!("🔑 Challenge generated for licence {} with établissement: {}", licence_id, etablissement.nom);
 
-        // ✅ Utiliser la clé EN CLAIR pour la signature
         let licence_key_plain = activation_key.key_text.clone();
         
         let signature = self.crypto.sign_licence_data(
-            &licence_key_plain,  // ✅ EN CLAIR
+            &licence_key_plain,
             &format!("key_{}", licence_id),
             &expires_at,
             &challenge,
@@ -220,10 +221,9 @@ impl LicenceService {
 
         let public_key = self.crypto.get_public_key_base64()?;
 
-        // ✅ Le fichier de licence contient la clé EN CLAIR
         let licence_file = LicenceFile {
             licence_id: format!("key_{}", licence_id),
-            licence_key: licence_key_plain,  // ✅ EN CLAIR
+            licence_key: licence_key_plain,
             school_id: activation_key.school_name.clone(),
             plan: activation_key.plan.clone(),
             issued_at: Utc::now(),
@@ -242,7 +242,7 @@ impl LicenceService {
     }
 
     // ================================================================
-    // ACTIVATION - AVEC CHIFFREMENT
+    // ACTIVATION
     // ================================================================
 
     pub async fn activate_from_file(
@@ -358,7 +358,6 @@ impl LicenceService {
             let device_id = appareil_info.identifiant_unique.clone();
             let key_id = existing_key.id;
 
-            // ✅ Mettre à jour en clair dans la base
             sqlx::query(
                 r#"
                 UPDATE activation_keys 
@@ -429,7 +428,6 @@ impl LicenceService {
         let ip_restrict = 0;
         let sec_score = self.calculate_sec_score(false, false, false);
 
-        // ✅ Créer la clé d'activation en clair (sans max_uses)
         let activation_key_plain = ActivationKey {
             id: 0,
             key_text: licence_key.clone(),
@@ -456,7 +454,6 @@ impl LicenceService {
             auto_revoke: 0,
         };
 
-        // ✅ Chiffrer avant insertion
         let key = self.key_manager.get_current_key();
         let encrypted_key = activation_key_plain.encrypt(&key.key)
             .map_err(|e| AppError::Crypto(format!("Erreur chiffrement clé: {}", e)))?;
@@ -594,7 +591,8 @@ impl LicenceService {
                 key_text: row.get::<Vec<u8>, _>("key_text"),
                 school_name: row.get::<Vec<u8>, _>("school_name"),
                 plan: row.get::<Vec<u8>, _>("plan"),
-                status: row.get::<Vec<u8>, _>("status"),
+                // ✅ status est maintenant en clair (String)
+                status: row.get::<String, _>("status"),
                 created_at: row.get::<Vec<u8>, _>("created_at"),
                 expires_at: row.get::<Vec<u8>, _>("expires_at"),
                 uses: row.get::<i64, _>("uses"),
@@ -609,7 +607,8 @@ impl LicenceService {
                 key_hash: row.get::<Vec<u8>, _>("key_hash"),
                 note: row.get::<Option<Vec<u8>>, _>("note"),
                 created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-                id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+                // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+                id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
                 synced: row.get::<i64, _>("synced"),
                 sync_date: row.get::<Option<String>, _>("sync_date"),
                 auto_revoke: row.get::<i64, _>("auto_revoke"),
@@ -654,7 +653,8 @@ impl LicenceService {
                 key_text: Vec::new(),
                 school_name: Vec::new(),
                 plan: Vec::new(),
-                status: row.get::<Vec<u8>, _>("status"),
+                // ✅ status est maintenant en clair (String)
+                status: row.get::<String, _>("status"),
                 created_at: Vec::new(),
                 expires_at: Vec::new(),
                 uses: row.get::<i64, _>("uses"),
@@ -730,7 +730,8 @@ impl LicenceService {
                 key_text: row.get::<Vec<u8>, _>("key_text"),
                 school_name: row.get::<Vec<u8>, _>("school_name"),
                 plan: row.get::<Vec<u8>, _>("plan"),
-                status: row.get::<Vec<u8>, _>("status"),
+                // ✅ status est maintenant en clair (String)
+                status: row.get::<String, _>("status"),
                 created_at: row.get::<Vec<u8>, _>("created_at"),
                 expires_at: row.get::<Vec<u8>, _>("expires_at"),
                 uses: row.get::<i64, _>("uses"),
@@ -745,7 +746,8 @@ impl LicenceService {
                 key_hash: row.get::<Vec<u8>, _>("key_hash"),
                 note: row.get::<Option<Vec<u8>>, _>("note"),
                 created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-                id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+                // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+                id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
                 synced: row.get::<i64, _>("synced"),
                 sync_date: row.get::<Option<String>, _>("sync_date"),
                 auto_revoke: row.get::<i64, _>("auto_revoke"),
@@ -783,7 +785,8 @@ impl LicenceService {
                 key_text: row.get::<Vec<u8>, _>("key_text"),
                 school_name: row.get::<Vec<u8>, _>("school_name"),
                 plan: row.get::<Vec<u8>, _>("plan"),
-                status: row.get::<Vec<u8>, _>("status"),
+                // ✅ status est maintenant en clair (String)
+                status: row.get::<String, _>("status"),
                 created_at: row.get::<Vec<u8>, _>("created_at"),
                 expires_at: row.get::<Vec<u8>, _>("expires_at"),
                 uses: row.get::<i64, _>("uses"),
@@ -798,7 +801,8 @@ impl LicenceService {
                 key_hash: row.get::<Vec<u8>, _>("key_hash"),
                 note: row.get::<Option<Vec<u8>>, _>("note"),
                 created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-                id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+                // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+                id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
                 synced: row.get::<i64, _>("synced"),
                 sync_date: row.get::<Option<String>, _>("sync_date"),
                 auto_revoke: row.get::<i64, _>("auto_revoke"),
@@ -884,7 +888,6 @@ impl LicenceService {
         let ip_restrict = data.ip_restrict as i64;
         let fingerprint = format!("fp_{:x}", rand::random::<u32>());
 
-        // ✅ Créer la clé en clair (sans max_uses)
         let activation_key_plain = ActivationKey {
             id: 0,
             key_text: key_text.clone(),
@@ -915,7 +918,6 @@ impl LicenceService {
         let encrypted_key = activation_key_plain.encrypt(&key.key)
             .map_err(|e| AppError::Crypto(format!("Erreur chiffrement: {}", e)))?;
 
-        // ✅ INSERT avec auto_revoke
         let row = sqlx::query(
             r#"
             INSERT INTO activation_keys (
@@ -956,13 +958,13 @@ impl LicenceService {
         .fetch_one(&self.pool)
         .await?;
 
-        // ✅ Lire avec auto_revoke
         let encrypted_result = ActivationKeyEncrypted {
             id: row.get::<i64, _>("id"),
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            // ✅ status est maintenant en clair (String)
+            status: row.get::<String, _>("status"),
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -977,7 +979,8 @@ impl LicenceService {
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
             auto_revoke: row.get::<i64, _>("auto_revoke"),
@@ -1167,7 +1170,8 @@ impl LicenceService {
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            // ✅ status est maintenant en clair (String)
+            status: row.get::<String, _>("status"),
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -1182,7 +1186,8 @@ impl LicenceService {
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
             auto_revoke: row.get::<i64, _>("auto_revoke"),
@@ -1224,7 +1229,8 @@ impl LicenceService {
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            // ✅ status est maintenant en clair (String)
+            status: row.get::<String, _>("status"),
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -1239,7 +1245,8 @@ impl LicenceService {
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
             auto_revoke: row.get::<i64, _>("auto_revoke"),
@@ -1278,7 +1285,8 @@ impl LicenceService {
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            // ✅ status est maintenant en clair (String)
+            status: row.get::<String, _>("status"),
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -1293,7 +1301,8 @@ impl LicenceService {
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
             auto_revoke: row.get::<i64, _>("auto_revoke"),
@@ -1332,7 +1341,8 @@ impl LicenceService {
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            // ✅ status est maintenant en clair (String)
+            status: row.get::<String, _>("status"),
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -1347,7 +1357,8 @@ impl LicenceService {
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ id_etablissement est une clé étrangère, elle est en clair (Option<String>)
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
             auto_revoke: row.get::<i64, _>("auto_revoke"),

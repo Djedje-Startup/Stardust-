@@ -87,7 +87,9 @@ pub async fn verify_api_key_middleware(
             "error": "Clé API invalide"
         }))
     }
+    
 }
+
 
 /// ✅ Vérifie si la clé API est valide (fonction utilitaire)
 pub fn is_valid_api_key(api_key: &str) -> bool {

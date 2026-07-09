@@ -1,6 +1,7 @@
-// src/models/licence.rs - AVEC CHIFFREMENT (CORRIGÉ DÉFINITIVEMENT - v2)
+// src/models/licence.rs - AVEC CHIFFREMENT (CORRIGÉ DÉFINITIVEMENT - v3)
 // ✅ RÈGLE : seuls les champs TEXTE sensibles sont chiffrés (Vec<u8>).
 //    Tous les compteurs/flags numériques restent en i64 EN CLAIR.
+// ✅ status est EN CLAIR (String) car colonne TEXT avec CHECK constraint
 // ⚠️ ATTENTION : decrypt_or_raw NE DOIT JAMAIS contenir de heuristique du
 //    type "si c'est du texte ASCII imprimable, c'est déjà en clair".
 //    Un JSON chiffré (base64 + accolades + deux-points) EST composé à 100%
@@ -28,7 +29,7 @@ pub struct ActivationKey {
     pub key_text: String,
     pub school_name: String,
     pub plan: String,
-    pub status: String,
+    pub status: String,          // ✅ EN CLAIR (CHECK constraint)
     pub created_at: String,
     pub expires_at: String,
     pub uses: i64,
@@ -44,7 +45,7 @@ pub struct ActivationKey {
     pub key_hash: String,
     pub note: Option<String>,
     pub created_by: Option<String>,
-    pub id_etablissement: Option<String>,
+    pub id_etablissement: Option<String>,  // ✅ EN CLAIR (clé étrangère)
     pub synced: i64,
     pub sync_date: Option<String>,
 }
@@ -59,7 +60,8 @@ pub struct ActivationKeyEncrypted {
     pub key_text: Vec<u8>,
     pub school_name: Vec<u8>,
     pub plan: Vec<u8>,
-    pub status: Vec<u8>,
+    // ✅ status est EN CLAIR (String) - CHECK constraint
+    pub status: String,              // ✅ EN CLAIR (TEXT avec CHECK)
     pub created_at: Vec<u8>,
     pub expires_at: Vec<u8>,
     pub uses: i64,
@@ -76,7 +78,8 @@ pub struct ActivationKeyEncrypted {
     pub key_hash: Vec<u8>,
     pub note: Option<Vec<u8>>,
     pub created_by: Option<Vec<u8>>,
-    pub id_etablissement: Option<Vec<u8>>,
+    // ✅ id_etablissement est une clé étrangère, elle est EN CLAIR
+    pub id_etablissement: Option<String>,  // ✅ EN CLAIR (UUID)
     pub sync_date: Option<String>,
 }
 
@@ -98,7 +101,8 @@ impl ActivationKey {
             key_text: SmartEncryption::encrypt_smart(self.key_text.as_bytes(), DataSensitivity::Critical, key)?,
             school_name: SmartEncryption::encrypt_smart(self.school_name.as_bytes(), DataSensitivity::Sensitive, key)?,
             plan: SmartEncryption::encrypt_smart(self.plan.as_bytes(), DataSensitivity::Sensitive, key)?,
-            status: SmartEncryption::encrypt_smart(self.status.as_bytes(), DataSensitivity::Sensitive, key)?,
+            // ✅ status reste en clair
+            status: self.status.clone(),
             created_at: SmartEncryption::encrypt_smart(self.created_at.as_bytes(), DataSensitivity::Public, key)?,
             expires_at: SmartEncryption::encrypt_smart(self.expires_at.as_bytes(), DataSensitivity::Sensitive, key)?,
             uses: self.uses,
@@ -115,7 +119,8 @@ impl ActivationKey {
             key_hash: SmartEncryption::encrypt_smart(self.key_hash.as_bytes(), DataSensitivity::Critical, key)?,
             note: self.note.as_ref().map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key)).transpose()?,
             created_by: self.created_by.as_ref().map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key)).transpose()?,
-            id_etablissement: self.id_etablissement.as_ref().map(|s| SmartEncryption::encrypt_smart(s.as_bytes(), DataSensitivity::Sensitive, key)).transpose()?,
+            // ✅ id_etablissement reste en clair (clé étrangère)
+            id_etablissement: self.id_etablissement.clone(),
             sync_date: self.sync_date.clone(),
         })
     }
@@ -126,10 +131,9 @@ impl ActivationKey {
 // ================================================================
 
 impl ActivationKeyEncrypted {
-    /// ✅ CORRIGÉ (encore) : on tente TOUJOURS le vrai déchiffrement en
-    /// premier, sans AUCUNE heuristique de type "texte imprimable = déjà
-    /// en clair". Ne retombe sur les octets bruts qu'en cas d'échec réel
-    /// de SmartEncryption::decrypt_smart.
+    /// ✅ CORRIGÉ : on tente TOUJOURS le vrai déchiffrement en
+    /// premier, sans AUCUNE heuristique. Ne retombe sur les octets
+    /// bruts qu'en cas d'échec réel de SmartEncryption::decrypt_smart.
     fn decrypt_or_raw(data: &[u8], key: &[u8]) -> Result<Vec<u8>> {
         if data.is_empty() {
             return Ok(Vec::new());
@@ -157,9 +161,8 @@ impl ActivationKeyEncrypted {
         let plan = String::from_utf8(plan_bytes)
             .unwrap_or_else(|_| String::from_utf8_lossy(&self.plan).to_string());
         
-        let status_bytes = Self::decrypt_or_raw(&self.status, key)?;
-        let status = String::from_utf8(status_bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&self.status).to_string());
+        // ✅ status est déjà en clair
+        let status = self.status.clone();
         
         let created_at_bytes = Self::decrypt_or_raw(&self.created_at, key)?;
         let created_at = String::from_utf8(created_at_bytes)
@@ -201,18 +204,15 @@ impl ActivationKeyEncrypted {
                 .unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
         } else { None };
         
-        let id_etablissement = if let Some(ref s) = self.id_etablissement {
-            let dec = Self::decrypt_or_raw(s, key)?;
-            Some(String::from_utf8(dec)
-                .unwrap_or_else(|_| String::from_utf8_lossy(s).to_string()))
-        } else { None };
+        // ✅ id_etablissement est déjà en clair (Option<String>)
+        let id_etablissement = self.id_etablissement.clone();
 
         Ok(ActivationKey {
             id: self.id,
             key_text,
             school_name,
             plan,
-            status,
+            status,                    // ✅ Déjà en clair
             created_at,
             expires_at,
             uses: self.uses,
@@ -228,7 +228,7 @@ impl ActivationKeyEncrypted {
             key_hash,
             note,
             created_by,
-            id_etablissement,
+            id_etablissement,          // ✅ Déjà en clair
             synced: self.synced,
             sync_date: self.sync_date.clone(),
         })

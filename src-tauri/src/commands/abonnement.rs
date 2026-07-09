@@ -556,4 +556,5 @@ pub async fn get_abonnement_stats(
             "plans": plans
         }
     }))
+    
 }

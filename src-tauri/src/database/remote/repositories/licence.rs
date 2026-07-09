@@ -1,6 +1,10 @@
-// src/database/remote/repositories/licence.rs - AVEC CHIFFREMENT (CORRIGÉ DÉFINITIVEMENT)
+// src/database/remote/repositories/licence.rs - VERSION CORRIGÉE
+// ✅ status est maintenant en clair (String)
+// ✅ id_etablissement est en clair (Option<String>) - avec conversion UUID ↔ String
+// ✅ Tous les autres champs sensibles restent en Vec<u8>
 
 use sqlx::{PgPool, Row, Executor, Postgres};
+use uuid::Uuid;
 use crate::models::licence::{ActivationKey, ActivationKeyEncrypted};
 use crate::crypto::CryptoKeyManager;
 use anyhow::Result;
@@ -35,12 +39,16 @@ pub async fn get_all(
     let mut keys = Vec::new();
 
     for row in rows {
+        // ✅ Lire id_etablissement comme Option<Uuid> et convertir en Option<String>
+        let id_etablissement_uuid: Option<Uuid> = row.get("id_etablissement");
+        let id_etablissement = id_etablissement_uuid.map(|u| u.to_string());
+
         let encrypted = ActivationKeyEncrypted {
             id: row.get::<i64, _>("id"),
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            status: row.get::<String, _>("status"),                    // ✅ EN CLAIR
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -56,7 +64,8 @@ pub async fn get_all(
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ Converti UUID → String
+            id_etablissement,
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
         };
@@ -102,12 +111,16 @@ pub async fn get_unsynced(
     let mut keys = Vec::new();
 
     for row in rows {
+        // ✅ Lire id_etablissement comme Option<Uuid> et convertir en Option<String>
+        let id_etablissement_uuid: Option<Uuid> = row.get("id_etablissement");
+        let id_etablissement = id_etablissement_uuid.map(|u| u.to_string());
+
         let encrypted = ActivationKeyEncrypted {
             id: row.get::<i64, _>("id"),
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            status: row.get::<String, _>("status"),                    // ✅ EN CLAIR
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -123,7 +136,8 @@ pub async fn get_unsynced(
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ Converti UUID → String
+            id_etablissement,
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
         };
@@ -166,12 +180,17 @@ pub async fn get_by_id(
 
     if let Some(row) = row {
         let key = key_manager.get_current_key();
+        
+        // ✅ Lire id_etablissement comme Option<Uuid> et convertir en Option<String>
+        let id_etablissement_uuid: Option<Uuid> = row.get("id_etablissement");
+        let id_etablissement = id_etablissement_uuid.map(|u| u.to_string());
+
         let encrypted = ActivationKeyEncrypted {
             id: row.get::<i64, _>("id"),
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            status: row.get::<String, _>("status"),                    // ✅ EN CLAIR
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -187,7 +206,8 @@ pub async fn get_by_id(
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ Converti UUID → String
+            id_etablissement,
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
         };
@@ -215,6 +235,7 @@ where
     let crypto_key = key_manager.get_current_key();
     let encrypted = key.encrypt(&crypto_key.key)?;
     
+    // ✅ created_at et expires_at sont des TIMESTAMPTZ (non chiffrés)
     let created_at = chrono::DateTime::parse_from_rfc3339(&key.created_at)
         .map(|dt| dt.with_timezone(&chrono::Utc))
         .unwrap_or_else(|_| chrono::Utc::now());
@@ -226,6 +247,11 @@ where
     let sync_date = key.sync_date.as_ref()
         .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
         .map(|dt| dt.with_timezone(&chrono::Utc));
+
+    // ✅ Convertir Option<String> → Option<Uuid> pour PostgreSQL
+    let id_etablissement_uuid: Option<Uuid> = encrypted.id_etablissement
+        .as_ref()
+        .and_then(|s| Uuid::parse_str(s).ok());
     
     sqlx::query(
         r#"
@@ -261,29 +287,30 @@ where
             sync_date = EXCLUDED.sync_date
         "#
     )
-    .bind(encrypted.id)
-    .bind(&encrypted.key_text)
-    .bind(&encrypted.school_name)
-    .bind(&encrypted.plan)
-    .bind(&encrypted.status)
-    .bind(created_at)
-    .bind(expires_at)
-    .bind(encrypted.uses)          // ✅ i64 (NON CHIFFRÉ)
-    .bind(encrypted.hw_lock)       // ✅ i64 (NON CHIFFRÉ)
-    .bind(encrypted.two_fa)        // ✅ i64 (NON CHIFFRÉ)
-    .bind(&encrypted.secret_2fa)
-    .bind(encrypted.ip_restrict)   // ✅ i64 (NON CHIFFRÉ)
-    .bind(encrypted.auto_revoke)   // ✅ i64 (NON CHIFFRÉ)
-    .bind(encrypted.sec_score)     // ✅ i64 (NON CHIFFRÉ)
-    .bind(&encrypted.fingerprint)
-    .bind(&encrypted.activation_method)
-    .bind(encrypted.revocations)   // ✅ i64 (NON CHIFFRÉ)
-    .bind(&encrypted.key_hash)
-    .bind(&encrypted.note)
-    .bind(&encrypted.created_by)
-    .bind(&encrypted.id_etablissement)
-    .bind(encrypted.synced)        // ✅ i64 (NON CHIFFRÉ)
-    .bind(sync_date)
+    .bind(encrypted.id)                        // $1 - i64
+    .bind(&encrypted.key_text)                 // $2 - Vec<u8>
+    .bind(&encrypted.school_name)              // $3 - Vec<u8>
+    .bind(&encrypted.plan)                     // $4 - Vec<u8>
+    .bind(&encrypted.status)                   // ✅ $5 - String (EN CLAIR)
+    .bind(created_at)                          // $6 - TIMESTAMPTZ
+    .bind(expires_at)                          // $7 - TIMESTAMPTZ
+    .bind(encrypted.uses)                      // $8 - i64 (NON CHIFFRÉ)
+    .bind(encrypted.hw_lock)                   // $9 - i64 (NON CHIFFRÉ)
+    .bind(encrypted.two_fa)                    // $10 - i64 (NON CHIFFRÉ)
+    .bind(&encrypted.secret_2fa)               // $11 - Option<Vec<u8>>
+    .bind(encrypted.ip_restrict)               // $12 - i64 (NON CHIFFRÉ)
+    .bind(encrypted.auto_revoke)               // $13 - i64 (NON CHIFFRÉ)
+    .bind(encrypted.sec_score)                 // $14 - i64 (NON CHIFFRÉ)
+    .bind(&encrypted.fingerprint)              // $15 - Option<Vec<u8>>
+    .bind(&encrypted.activation_method)        // $16 - Vec<u8>
+    .bind(encrypted.revocations)               // $17 - i64 (NON CHIFFRÉ)
+    .bind(&encrypted.key_hash)                 // $18 - Vec<u8>
+    .bind(&encrypted.note)                     // $19 - Option<Vec<u8>>
+    .bind(&encrypted.created_by)               // $20 - Option<Vec<u8>>
+    // ✅ Converti String → UUID
+    .bind(id_etablissement_uuid)               // $21 - Option<Uuid>
+    .bind(encrypted.synced)                    // $22 - i64 (NON CHIFFRÉ)
+    .bind(sync_date)                           // $23 - Option<TIMESTAMPTZ>
     .execute(executor)
     .await?;
 

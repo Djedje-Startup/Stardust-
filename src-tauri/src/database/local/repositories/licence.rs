@@ -1,7 +1,8 @@
-// src/database/local/repositories/licence.rs
-// ✅ VERSION CORRIGÉE - SANS DOUBLONS
+// src/database/local/repositories/licence.rs - VERSION CORRIGÉE
 // ✅ hw_lock, two_fa, ip_restrict, sec_score, revocations, synced sont des i64
 //    EN CLAIR (vrais INTEGER en base), pas des Vec<u8> chiffrés.
+// ✅ status est maintenant en clair (String) pour correspondre à la colonne TEXT
+// ✅ id_etablissement est en clair (Option<String>) car c'est une clé étrangère
 
 use sqlx::{SqlitePool, Row};
 use crate::models::licence::{ActivationKey, ActivationKeyEncrypted, LicenceAllowedIp};
@@ -38,12 +39,15 @@ pub async fn get_unsynced(
     let mut keys = Vec::new();
 
     for row in rows {
+        // ✅ status est maintenant en clair (String)
+        // ✅ id_etablissement est en clair (Option<String>) - clé étrangère
+        // ✅ Tous les autres champs sensibles restent en Vec<u8>
         let encrypted = ActivationKeyEncrypted {
             id: row.get::<i64, _>("id"),
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            status: row.get::<String, _>("status"),                    // ✅ EN CLAIR
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -59,7 +63,8 @@ pub async fn get_unsynced(
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            // ✅ id_etablissement est une clé étrangère, elle est en clair (String)
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
         };
@@ -103,12 +108,14 @@ pub async fn get_by_key(
 
     if let Some(row) = row {
         let key = key_manager.get_current_key();
+        // ✅ status est maintenant en clair (String)
+        // ✅ id_etablissement est en clair (Option<String>) - clé étrangère
         let encrypted = ActivationKeyEncrypted {
             id: row.get::<i64, _>("id"),
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            status: row.get::<String, _>("status"),                    // ✅ EN CLAIR
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -124,7 +131,7 @@ pub async fn get_by_key(
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
         };
@@ -161,12 +168,14 @@ pub async fn get_by_id(
 
     if let Some(row) = row {
         let key = key_manager.get_current_key();
+        // ✅ status est maintenant en clair (String)
+        // ✅ id_etablissement est en clair (Option<String>) - clé étrangère
         let encrypted = ActivationKeyEncrypted {
             id: row.get::<i64, _>("id"),
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            status: row.get::<String, _>("status"),                    // ✅ EN CLAIR
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -182,7 +191,7 @@ pub async fn get_by_id(
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
         };
@@ -235,12 +244,14 @@ pub async fn get_all(
     let mut keys = Vec::new();
 
     for row in rows {
+        // ✅ status est maintenant en clair (String)
+        // ✅ id_etablissement est en clair (Option<String>) - clé étrangère
         let encrypted = ActivationKeyEncrypted {
             id: row.get::<i64, _>("id"),
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            status: row.get::<String, _>("status"),                    // ✅ EN CLAIR
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -256,7 +267,7 @@ pub async fn get_all(
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
         };
@@ -298,12 +309,14 @@ pub async fn get_expired(
     let mut keys = Vec::new();
 
     for row in rows {
+        // ✅ status est maintenant en clair (String)
+        // ✅ id_etablissement est en clair (Option<String>) - clé étrangère
         let encrypted = ActivationKeyEncrypted {
             id: row.get::<i64, _>("id"),
             key_text: row.get::<Vec<u8>, _>("key_text"),
             school_name: row.get::<Vec<u8>, _>("school_name"),
             plan: row.get::<Vec<u8>, _>("plan"),
-            status: row.get::<Vec<u8>, _>("status"),
+            status: row.get::<String, _>("status"),                    // ✅ EN CLAIR
             created_at: row.get::<Vec<u8>, _>("created_at"),
             expires_at: row.get::<Vec<u8>, _>("expires_at"),
             uses: row.get::<i64, _>("uses"),
@@ -319,7 +332,7 @@ pub async fn get_expired(
             key_hash: row.get::<Vec<u8>, _>("key_hash"),
             note: row.get::<Option<Vec<u8>>, _>("note"),
             created_by: row.get::<Option<Vec<u8>>, _>("created_by"),
-            id_etablissement: row.get::<Option<Vec<u8>>, _>("id_etablissement"),
+            id_etablissement: row.get::<Option<String>, _>("id_etablissement"),
             synced: row.get::<i64, _>("synced"),
             sync_date: row.get::<Option<String>, _>("sync_date"),
         };
@@ -402,7 +415,7 @@ pub async fn update(
     )
     .bind(&encrypted.school_name)
     .bind(&encrypted.plan)
-    .bind(&encrypted.status)
+    .bind(&encrypted.status)         // ✅ String (EN CLAIR)
     .bind(&encrypted.expires_at)
     .bind(encrypted.hw_lock)         // ✅ i64 (NON CHIFFRÉ)
     .bind(encrypted.two_fa)          // ✅ i64 (NON CHIFFRÉ)
@@ -416,7 +429,7 @@ pub async fn update(
     .bind(&encrypted.key_hash)
     .bind(&encrypted.note)
     .bind(&encrypted.created_by)
-    .bind(&encrypted.id_etablissement)
+    .bind(&encrypted.id_etablissement) // ✅ String (EN CLAIR)
     .bind(encrypted.synced)          // ✅ i64 (NON CHIFFRÉ)
     .bind(&now)
     .bind(encrypted.id)

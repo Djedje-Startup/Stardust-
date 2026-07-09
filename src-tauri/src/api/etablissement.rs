@@ -1,4 +1,4 @@
-// src/api/etablissement.rs - AVEC CHIFFREMENT (CORRIGÉ - champs CHECK en clair)
+// src/api/etablissement.rs - AVEC CHIFFREMENT (CORRIGÉ - champs CHECK en clair + UUID conversion + synced en i32)
 
 use actix_web::{web, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,7 @@ use serde_json::json;
 use sqlx::{PgPool, Row};
 use log::{info, error};
 use chrono::Utc;
+use uuid::Uuid;  // ✅ AJOUTÉ
 use crate::crypto::CryptoKeyManager;
 use crate::models::etablissement::{Etablissement, EtablissementEncrypted};
 
@@ -345,9 +346,21 @@ pub async fn get_etablissement(
     pg_pool: web::Data<PgPool>,
     key_manager: web::Data<CryptoKeyManager>,
 ) -> impl Responder {
-    let id_etablissement = path.into_inner();
+    let id_etablissement_str = path.into_inner();
     
-    info!("🔍 Récupération établissement: {}", id_etablissement);
+    info!("🔍 Récupération établissement: {}", id_etablissement_str);
+    
+    // ✅ Convertir l'ID en UUID
+    let id_uuid = match Uuid::parse_str(&id_etablissement_str) {
+        Ok(uuid) => uuid,
+        Err(e) => {
+            error!("❌ ID invalide: {} - {}", id_etablissement_str, e);
+            return HttpResponse::BadRequest().json(json!({
+                "success": false,
+                "error": format!("ID d'établissement invalide: {}", id_etablissement_str)
+            }));
+        }
+    };
     
     let row = sqlx::query(
         r#"
@@ -362,17 +375,21 @@ pub async fn get_etablissement(
         WHERE id_etablissement = $1
         "#
     )
-    .bind(&id_etablissement)
+    .bind(id_uuid)  // ✅ UUID, pas String
     .fetch_optional(&**pg_pool)
     .await;
 
     match row {
         Ok(Some(row)) => {
-            info!("✅ Établissement trouvé: {}", id_etablissement);
+            info!("✅ Établissement trouvé: {}", id_etablissement_str);
+            
+            // ✅ Lire id_etablissement comme Uuid et convertir en String
+            let id_etablissement_uuid: Uuid = row.get("id_etablissement");
+            let id_etablissement = id_etablissement_uuid.to_string();
             
             // ✅ 1. Récupérer les données de la base
             let encrypted = EtablissementEncrypted {
-                id_etablissement: row.get("id_etablissement"),
+                id_etablissement,
                 nom: row.get("nom"),
                 sigle: row.get("sigle"),
                 numero_agrement: row.get("numero_agrement"),
@@ -398,7 +415,8 @@ pub async fn get_etablissement(
                 statut: row.get("statut"),
                 date_creation: row.get("date_creation"),
                 date_modification: row.get("date_modification"),
-                synced: row.get("synced"),
+                // ✅ CORRIGÉ : synced est un INTEGER (i32) en PostgreSQL
+                synced: row.get::<i32, _>("synced") as i64,  // Conversion i32 → i64
                 sync_date: row.get("sync_date"),
             };
             
@@ -450,7 +468,7 @@ pub async fn get_etablissement(
             }))
         }
         Ok(None) => {
-            info!("❌ Établissement non trouvé: {}", id_etablissement);
+            info!("❌ Établissement non trouvé: {}", id_etablissement_str);
             HttpResponse::NotFound().json(json!({
                 "success": false,
                 "error": "Établissement non trouvé"

@@ -790,15 +790,16 @@ pub async fn validate_challenge(
     }
     
     // ✅ 2. Récupérer le licence_id (UUID) à partir de la licence_key (TEXT)
-    let licence_id: Option<String> = match sqlx::query_scalar(
+    // On utilise le cast SQL pour éviter les problèmes de type
+    let licence_id: Option<Uuid> = match sqlx::query_scalar(
         "SELECT licence_id FROM licences WHERE licence_key = $1"
     )
     .bind(&req.licence_key)
     .fetch_optional(&**pool)
     .await {
-        Ok(Some(id)) => {
-            info!("✅ Licence trouvée: {} -> {}", req.licence_key, id);
-            Some(id)
+        Ok(Some(uuid)) => {
+            info!("✅ Licence trouvée: {} -> {}", req.licence_key, uuid);
+            Some(uuid)
         }
         Ok(None) => {
             error!("❌ Licence non trouvée: {}", req.licence_key);
@@ -826,7 +827,7 @@ pub async fn validate_challenge(
         "#
     )
     .bind(&req.challenge)
-    .bind(&licence_id)  // ← UUID (licence_id), pas TEXT (licence_key)
+    .bind(&licence_id)  // ✅ UUID, pas String
     .bind(&req.device_id)
     .bind(expires_at)
     .execute(&**pool)
