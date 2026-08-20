@@ -8,7 +8,7 @@ use log::{info, error};
 use chrono::Utc;
 use uuid::Uuid;  // ✅ AJOUTÉ
 use crate::crypto::CryptoKeyManager;
-use crate::models::etablissement::{Etablissement, EtablissementEncrypted};
+use crate::models::etablissement::EtablissementEncrypted;
 
 // ================================================================
 // REQUÊTE CHIFFRÉE POUR LA SYNC

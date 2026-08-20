@@ -38,7 +38,7 @@ export default function SplashScreen({ onFinish, duration = 6000 }: SplashScreen
         {/* Logo avec animation */}
         <div className="logo-container">
           <img 
-            src="/LogoNova.png" 
+            src="/stardustlogo.png" 
             alt="Stardust" 
             className="logo"
           />

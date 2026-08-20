@@ -2,37 +2,53 @@
 
 use tauri::command;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::{SqlitePool, PgPool};
 use sqlx::Row;
 use chrono::{Utc, Duration};
 use uuid::Uuid;
-use log::{info, error};
+use log::{info, error, warn};
 
 use crate::services::licence_service::LicenceService;
+use crate::services::abonnement::AbonnementService;
+use crate::database::connection::DjedjePool;
 use crate::models::licence::*;
 use crate::models::abonnement::Abonnement;
 use crate::models::etablissement::{Etablissement, EtablissementInfo};
-use crate::crypto::CryptoKeyManager;
+use crate::crypto::{CryptoKeyManager, SmartEncryption};
+
+/// Résout l'`abonnement_id` distant (base PostgreSQL partagée avec Djedje) à
+/// partir d'une `licence_key` locale. `None` si la licence/l'abonnement n'ont
+/// pas encore été synchronisés côté remote (ex: licence créée hors-ligne).
+async fn resolve_remote_abonnement_id(pg_pool: &PgPool, licence_key: &str) -> Option<Uuid> {
+    sqlx::query_scalar::<_, Uuid>(
+        r#"
+        SELECT a.abonnement_id
+        FROM abonnements a
+        JOIN licences l ON l.licence_id = a.licence_id
+        WHERE l.licence_key = $1
+        "#
+    )
+    .bind(licence_key)
+    .fetch_optional(pg_pool)
+    .await
+    .unwrap_or_else(|e| {
+        warn!("⚠️ Impossible de résoudre l'abonnement distant pour {}: {}", licence_key, e);
+        None
+    })
+}
 
 // ================================================================
 // FONCTION UTILITAIRE - Capitaliser le plan
 // ================================================================
 
-/// ✅ Capitalise le plan de licence (gère tous les plans)
+/// ✅ Normalise un plan vers l'un des 3 codes canoniques STANDARD/PREMIUM/GOLDEN
+/// (contrat de données partagé avec Djedje — CHECK constraint stricte côté SQL).
+/// Tolère les anciens noms Stardust ("Basic"/"Gold") pour ne pas casser les
+/// saisies existantes, mais retourne toujours un code canonique en sortie.
 fn capitalize_plan(plan: &str) -> String {
-    let lower = plan.to_lowercase();
-    match lower.as_str() {
-        "basic" => "Basic".to_string(),
-        "premium" => "Premium".to_string(),
-        "gold" => "Gold".to_string(),
-        _ => {
-            let mut chars = lower.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-            }
-        }
-    }
+    crate::models::plan_codes::normalize_plan(plan)
+        .unwrap_or(crate::models::plan_codes::STANDARD)
+        .to_string()
 }
 
 // ================================================================
@@ -197,6 +213,40 @@ async fn create_or_get_etablissement(
 }
 
 // ================================================================
+// FONCTION UTILITAIRE - Déchiffrer le nom de l'établissement
+// (même logique que commands/abonnement.rs::decrypt_etablissement_nom)
+// ================================================================
+
+async fn decrypt_etablissement_nom(
+    id_etablissement: &str,
+    pool: &SqlitePool,
+    key_manager: &CryptoKeyManager,
+) -> Result<String, String> {
+    let row = sqlx::query("SELECT nom FROM Etablissement WHERE id_etablissement = ?")
+        .bind(id_etablissement)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("Erreur récupération établissement: {}", e))?;
+
+    if let Some(row) = row {
+        let nom_chiffre: Vec<u8> = row.get("nom");
+
+        if nom_chiffre.is_empty() {
+            return Ok(id_etablissement.to_string());
+        }
+
+        let key = key_manager.get_current_key();
+        match SmartEncryption::decrypt_smart(&nom_chiffre, &key.key) {
+            Ok((decrypted, _)) => String::from_utf8(decrypted)
+                .map_err(|e| format!("Erreur conversion UTF-8: {}", e)),
+            Err(e) => Err(format!("Erreur déchiffrement établissement: {}", e)),
+        }
+    } else {
+        Err("Établissement introuvable".to_string())
+    }
+}
+
+// ================================================================
 // EXPORT - Générer le fichier .licpkg
 // ================================================================
 
@@ -235,16 +285,37 @@ pub async fn get_all_licences(
     key_manager: tauri::State<'_, CryptoKeyManager>,
 ) -> Result<Value, String> {
     info!("📋 GET_ALL_LICENCES called");
-    
+
     let service = LicenceService::new(
         pool.inner().clone(),
         key_manager.inner().clone(),
     );
-    
+
     match service.get_all_licences().await {
         Ok(licences) => {
             info!("✅ GET_ALL_LICENCES: {} found", licences.len());
-            Ok(serde_json::to_value(&licences).unwrap())
+
+            // ✅ Enrichit chaque clé avec le nom (déchiffré) de son établissement —
+            // sans ça, ActivationKey ne porte que id_etablissement (un UUID), que
+            // le frontend n'affiche jamais tel quel.
+            let mut enriched = Vec::with_capacity(licences.len());
+            for licence in licences {
+                let nom_etablissement = match &licence.id_etablissement {
+                    Some(id) => decrypt_etablissement_nom(id, &pool, &key_manager).await.ok(),
+                    None => None,
+                };
+
+                let mut value = serde_json::to_value(&licence).map_err(|e| e.to_string())?;
+                if let Value::Object(ref mut map) = value {
+                    map.insert(
+                        "nom_etablissement".to_string(),
+                        json!(nom_etablissement.unwrap_or_else(|| "Établissement inconnu".to_string())),
+                    );
+                }
+                enriched.push(value);
+            }
+
+            Ok(Value::Array(enriched))
         }
         Err(e) => {
             error!("❌ GET_ALL_LICENCES ERROR: {:?}", e);
@@ -291,6 +362,7 @@ pub async fn create_licence(
     data: CreateLicenceRequest,
     pool: tauri::State<'_, SqlitePool>,
     key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("🆕 CREATE_LICENCE called: {}", data.school_name);
     
@@ -372,7 +444,7 @@ pub async fn create_licence(
     .fetch_optional(&*pool)
     .await
     .map_err(|e| e.to_string())?
-    .unwrap_or_else(|| "MENSUEL".to_string());
+    .unwrap_or_else(|| "MONTHLY".to_string());
 
     let abonnement_row = sqlx::query(
         r#"
@@ -432,6 +504,7 @@ pub async fn create_licence(
     ).await.map_err(|e| e.to_string())?;
 
     info!("✅ LICENCE EXPORTED with établissement: {}", etablissement.nom);
+    sync_service.trigger();
 
     let jours = if let Ok(expiry) = chrono::DateTime::parse_from_rfc3339(&expires_at_str) {
         let expiry = expiry.with_timezone(&Utc);
@@ -464,17 +537,19 @@ pub async fn update_licence(
     data: UpdateLicenceRequest,
     pool: tauri::State<'_, SqlitePool>,
     key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("📝 UPDATE_LICENCE called: {}", licence_id);
-    
+
     let service = LicenceService::new(
         pool.inner().clone(),
         key_manager.inner().clone(),
     );
-    
+
     match service.update_licence(licence_id, data).await {
         Ok(licence) => {
             info!("✅ LICENCE UPDATED: {}", licence.key_text);
+            sync_service.trigger();
             Ok(serde_json::to_value(&licence).unwrap())
         }
         Err(e) => {
@@ -492,15 +567,18 @@ pub async fn update_licence(
 pub async fn revoke_licence(
     licence_id: i64,
     pool: tauri::State<'_, SqlitePool>,
+    pg_pool: tauri::State<'_, PgPool>,
+    djedje_pool: tauri::State<'_, DjedjePool>,
     key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("⛔ REVOKE_LICENCE called: {}", licence_id);
-    
+
     let service = LicenceService::new(
         pool.inner().clone(),
         key_manager.inner().clone(),
     );
-    
+
     let licence = match service.revoke_licence(licence_id).await {
         Ok(licence) => {
             info!("✅ LICENCE REVOKED: {}", licence.key_text);
@@ -532,6 +610,19 @@ pub async fn revoke_licence(
     })?;
 
     info!("✅ ABONNEMENT ANNULE pour licence: {}", licence.key_text);
+    sync_service.trigger();
+
+    // ✅ Propagation temps réel vers la base partagée avec Djedje (abonnements +
+    // licences + evenements_licence dans une transaction) — sans quoi Djedje ne
+    // verrait le changement qu'à la prochaine synchro locale→remote.
+    if let Some(abonnement_id) = resolve_remote_abonnement_id(&djedje_pool.inner().0, &licence.key_text).await {
+        let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone());
+        if let Err(e) = remote_service.desactiver_abonnement(abonnement_id, "ANNULE", "stardust").await {
+            error!("❌ Propagation distante (révocation) échouée pour {}: {:?}", licence.key_text, e);
+        }
+    } else {
+        warn!("⚠️ Aucun abonnement distant trouvé pour {} — pas de propagation temps réel", licence.key_text);
+    }
 
     Ok(json!({
         "success": true,
@@ -548,15 +639,18 @@ pub async fn revoke_licence(
 pub async fn suspend_licence(
     licence_id: i64,
     pool: tauri::State<'_, SqlitePool>,
+    pg_pool: tauri::State<'_, PgPool>,
+    djedje_pool: tauri::State<'_, DjedjePool>,
     key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("⏸️ SUSPEND_LICENCE called: {}", licence_id);
-    
+
     let service = LicenceService::new(
         pool.inner().clone(),
         key_manager.inner().clone(),
     );
-    
+
     let licence = match service.suspend_licence(licence_id).await {
         Ok(licence) => {
             info!("✅ LICENCE SUSPENDED: {}", licence.key_text);
@@ -587,6 +681,17 @@ pub async fn suspend_licence(
     })?;
 
     info!("✅ ABONNEMENT SUSPENDU pour licence: {}", licence.key_text);
+    sync_service.trigger();
+
+    // ✅ Propagation temps réel vers la base partagée avec Djedje.
+    if let Some(abonnement_id) = resolve_remote_abonnement_id(&djedje_pool.inner().0, &licence.key_text).await {
+        let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone());
+        if let Err(e) = remote_service.desactiver_abonnement(abonnement_id, "SUSPENDU", "stardust").await {
+            error!("❌ Propagation distante (suspension) échouée pour {}: {:?}", licence.key_text, e);
+        }
+    } else {
+        warn!("⚠️ Aucun abonnement distant trouvé pour {} — pas de propagation temps réel", licence.key_text);
+    }
 
     Ok(json!({
         "success": true,
@@ -603,15 +708,18 @@ pub async fn suspend_licence(
 pub async fn reactivate_licence(
     licence_id: i64,
     pool: tauri::State<'_, SqlitePool>,
+    pg_pool: tauri::State<'_, PgPool>,
+    djedje_pool: tauri::State<'_, DjedjePool>,
     key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("🔄 REACTIVATE_LICENCE called: {}", licence_id);
-    
+
     let service = LicenceService::new(
         pool.inner().clone(),
         key_manager.inner().clone(),
     );
-    
+
     let licence = match service.reactivate_licence(licence_id).await {
         Ok(licence) => {
             info!("✅ LICENCE REACTIVATED: {}", licence.key_text);
@@ -642,6 +750,19 @@ pub async fn reactivate_licence(
     })?;
 
     info!("✅ ABONNEMENT REACTIVÉ pour licence: {}", licence.key_text);
+    sync_service.trigger();
+
+    // ✅ Propagation temps réel vers la base partagée avec Djedje : recalcule
+    // date_debut/date_prochain_paiement/date_fin depuis la durée, repasse la
+    // licence distante ACTIVE, journalise l'événement — le tout transactionnel.
+    if let Some(abonnement_id) = resolve_remote_abonnement_id(&djedje_pool.inner().0, &licence.key_text).await {
+        let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone());
+        if let Err(e) = remote_service.reactiver_abonnement(abonnement_id, "stardust").await {
+            error!("❌ Propagation distante (réactivation) échouée pour {}: {:?}", licence.key_text, e);
+        }
+    } else {
+        warn!("⚠️ Aucun abonnement distant trouvé pour {} — pas de propagation temps réel", licence.key_text);
+    }
 
     Ok(json!({
         "success": true,
@@ -840,7 +961,7 @@ pub async fn create_test_licence(
             plan, duree, montant_original, montant_remise, montant_final,
             devise, date_debut, date_prochain_paiement, date_fin,
             statut, renouvellement_auto, metadata, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'MENSUEL', ?, 0, ?, 'XOF', ?, ?, ?, 'ACTIF', 1, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, 'MONTHLY', ?, 0, ?, 'XOF', ?, ?, ?, 'ACTIF', 1, ?, ?, ?)
         "#
     )
     .bind(&abonnement_id)

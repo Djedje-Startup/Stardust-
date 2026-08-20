@@ -1,7 +1,7 @@
 // src/services/abonnement/service.rs
 use sqlx::{PgPool, Row};
 use chrono::{Utc, DateTime};
-use log::{info, warn, error};
+use log::{info, warn};
 use anyhow::Result;
 use uuid::Uuid;
 use serde_json::json;
@@ -12,17 +12,26 @@ struct LicenceExpiration {
     pub id_etablissement: Uuid,
     pub date_expiration: DateTime<Utc>,
     pub licence_key: String,
-    pub duree: Option<String>,
     pub grace_period_jours: Option<i32>,
 }
 
+/// ⚠️ Deux bases PostgreSQL distinctes cohabitent ici :
+/// - `pool` : base PROPRE à Stardust (activation_keys, security_audit_logs,
+///   used_challenges, paiement_sessions...) — utilisée pour tout ce qui est
+///   interne à Stardust.
+/// - `djedje_pool` : base PARTAGÉE avec Djedje — utilisée UNIQUEMENT pour le
+///   contrat de données abonnements/licences/evenements_licence (c'est cette
+///   base que Djedje relit directement toutes les ~3 minutes).
+/// Ne jamais utiliser l'un pour une requête destinée à l'autre : les deux
+/// bases n'ont ni les mêmes contraintes, ni forcément le même schéma.
 pub struct AbonnementService {
     pool: PgPool,
+    djedje_pool: PgPool,
 }
 
 impl AbonnementService {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: PgPool, djedje_pool: PgPool) -> Self {
+        Self { pool, djedje_pool }
     }
 
     // ================================================================
@@ -40,19 +49,16 @@ impl AbonnementService {
                 l.licence_id, 
                 l.id_etablissement, 
                 l.date_expiration, 
-                l.licence_key, 
-                l.duree,
-                COALESCE(o.grace_period_jours, c.grace_period_days, 7) as grace_period_jours
+                l.licence_key,
+                COALESCE(c.grace_period_days, 7) as grace_period_jours
             FROM licences l
-            LEFT JOIN abonnements a ON a.licence_id = l.licence_id
-            LEFT JOIN offres o ON o.offre_id = a.offre_id
             LEFT JOIN configuration_paiement c ON c.id_etablissement = l.id_etablissement
             WHERE l.statut IN ('ACTIVE', 'GRACE_PERIOD')
             AND l.duree != 'A_VIE'
             AND l.date_expiration IS NOT NULL
             "#
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.djedje_pool)
         .await?;
 
         let mut expirations = Vec::new();
@@ -74,7 +80,7 @@ impl AbonnementService {
                     "#
                 )
                 .bind(licence.licence_id)
-                .execute(&self.pool)
+                .execute(&self.djedje_pool)
                 .await?;
 
                 // Mettre à jour l'abonnement associé
@@ -88,7 +94,7 @@ impl AbonnementService {
                     "#
                 )
                 .bind(licence.licence_id)
-                .execute(&self.pool)
+                .execute(&self.djedje_pool)
                 .await?;
 
                 expirations.push(licence.licence_id);
@@ -109,7 +115,7 @@ impl AbonnementService {
                     "grace_period": grace_period,
                     "jours_restants": jours_restants
                 }))
-                .execute(&self.pool)
+                .execute(&self.djedje_pool)
                 .await?;
 
                 info!("⛔ Licence expirée: {}", licence.licence_key);
@@ -125,7 +131,7 @@ impl AbonnementService {
                     "#
                 )
                 .bind(licence.licence_id)
-                .execute(&self.pool)
+                .execute(&self.djedje_pool)
                 .await?;
 
                 warn!("⏳ Licence en période de grâce: {} ({} jours)", 
@@ -345,20 +351,17 @@ impl AbonnementService {
                 l.statut,
                 l.date_expiration,
                 l.duree,
-                COALESCE(o.grace_period_jours, c.grace_period_days, 7) as grace_period_jours
+                COALESCE(c.grace_period_days, 7) as grace_period_jours
             FROM licences l
-            LEFT JOIN abonnements a ON a.licence_id = l.licence_id
-            LEFT JOIN offres o ON o.offre_id = a.offre_id
             LEFT JOIN configuration_paiement c ON c.id_etablissement = l.id_etablissement
             WHERE l.licence_key = $1
             "#
         )
         .bind(licence_key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.djedje_pool)
         .await?;
 
         if let Some(row) = row {
-            let licence_id: Uuid = row.get("licence_id");
             let statut: String = row.get("statut");
             let date_expiration: DateTime<Utc> = row.get("date_expiration");
             let duree: Option<String> = row.get("duree");
@@ -416,6 +419,212 @@ impl AbonnementService {
                 message: "Licence non trouvée".to_string(),
             })
         }
+    }
+
+    // ================================================================
+    // 7. RÉACTIVATION (paiement à l'agence) — TRANSACTIONNEL
+    // ================================================================
+    //
+    // Écrit dans la base PostgreSQL PARTAGÉE avec Djedje : abonnements +
+    // licences + evenements_licence dans UNE SEULE transaction, pour que
+    // Djedje (qui lit directement cette base toutes les ~3 minutes, plus une
+    // reprise immédiate à la reconnexion) voie un état toujours cohérent —
+    // jamais un abonnement ACTIF avec une licence encore SUSPENDED/EXPIRED.
+
+    /// Calcule (date_debut, date_prochain_paiement, date_fin) pour une durée
+    /// canonique donnée, à partir d'un instant de départ. `LIFETIME` ne
+    /// renouvelle jamais : les deux dates de fin sont `None`.
+    fn calculer_dates_abonnement(
+        duree: &str,
+        depuis: DateTime<Utc>,
+    ) -> Result<(DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+        let fin = match duree {
+            "MONTHLY" => Some(depuis + chrono::Months::new(1)),
+            "QUARTERLY" => Some(depuis + chrono::Months::new(3)),
+            "SEMESTER" => Some(depuis + chrono::Months::new(6)),
+            "YEARLY" => Some(depuis + chrono::Months::new(12)),
+            "LIFETIME" => None,
+            other => return Err(anyhow::anyhow!("Durée inconnue: {}", other)),
+        };
+        Ok((depuis, fin, fin))
+    }
+
+    /// Réactive un abonnement après paiement reçu à l'agence : remet
+    /// l'abonnement à ACTIF avec de nouvelles dates calculées depuis `duree`,
+    /// repasse la licence associée à ACTIVE si elle était EXPIRED/SUSPENDED,
+    /// et journalise l'événement — le tout dans une seule transaction.
+    pub async fn reactiver_abonnement(
+        &self,
+        abonnement_id: Uuid,
+        source: &str,
+    ) -> Result<()> {
+        let mut tx = self.djedje_pool.begin().await?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT licence_id, id_etablissement, duree
+            FROM abonnements
+            WHERE abonnement_id = $1
+            FOR UPDATE
+            "#
+        )
+        .bind(abonnement_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Abonnement introuvable: {}", abonnement_id))?;
+
+        let licence_id: Uuid = row.get("licence_id");
+        let id_etablissement: Uuid = row.get("id_etablissement");
+        let duree: String = row.get("duree");
+
+        let now = Utc::now();
+        let (date_debut, date_prochain_paiement, date_fin) =
+            Self::calculer_dates_abonnement(&duree, now)?;
+
+        sqlx::query(
+            r#"
+            UPDATE abonnements
+            SET statut = 'ACTIF',
+                date_debut = $1,
+                date_prochain_paiement = $2,
+                date_fin = $3,
+                date_annulation = NULL,
+                updated_at = NOW()
+            WHERE abonnement_id = $4
+            "#
+        )
+        .bind(date_debut)
+        .bind(date_prochain_paiement)
+        .bind(date_fin)
+        .bind(abonnement_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE licences
+            SET statut = 'ACTIVE', updated_at = NOW()
+            WHERE licence_id = $1 AND statut IN ('EXPIRED', 'SUSPENDED')
+            "#
+        )
+        .bind(licence_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO evenements_licence (
+                id_etablissement, licence_id, abonnement_id, type_event, message, source
+            ) VALUES ($1, $2, $3, 'REACTIVATION', $4, $5)
+            "#
+        )
+        .bind(id_etablissement)
+        .bind(licence_id)
+        .bind(abonnement_id)
+        .bind("Réactivé après paiement agence")
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        info!("✅ Abonnement réactivé (agence): {}", abonnement_id);
+        Ok(())
+    }
+
+    // ================================================================
+    // 8. DÉSACTIVATION MANUELLE (agence) — TRANSACTIONNEL
+    // ================================================================
+
+    /// Suspend ou annule un abonnement, met la licence associée en SUSPENDED
+    /// ou REVOKED en conséquence, et journalise l'événement — dans une seule
+    /// transaction. `statut_abonnement` doit être `'SUSPENDU'` ou `'ANNULE'`.
+    pub async fn desactiver_abonnement(
+        &self,
+        abonnement_id: Uuid,
+        statut_abonnement: &str,
+        source: &str,
+    ) -> Result<()> {
+        let (statut_licence, type_event, message): (&str, &str, &str) = match statut_abonnement {
+            "SUSPENDU" => ("SUSPENDED", "ABONNEMENT_SUSPENDU", "Suspendu par l'agence"),
+            "ANNULE" => ("REVOKED", "REVOCATION", "Révoqué par l'agence"),
+            other => return Err(anyhow::anyhow!("Statut abonnement invalide pour désactivation: {}", other)),
+        };
+
+        let mut tx = self.djedje_pool.begin().await?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT licence_id, id_etablissement
+            FROM abonnements
+            WHERE abonnement_id = $1
+            FOR UPDATE
+            "#
+        )
+        .bind(abonnement_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Abonnement introuvable: {}", abonnement_id))?;
+
+        let licence_id: Uuid = row.get("licence_id");
+        let id_etablissement: Uuid = row.get("id_etablissement");
+
+        if statut_abonnement == "ANNULE" {
+            sqlx::query(
+                r#"
+                UPDATE abonnements
+                SET statut = $1, date_annulation = NOW(), updated_at = NOW()
+                WHERE abonnement_id = $2
+                "#
+            )
+            .bind(statut_abonnement)
+            .bind(abonnement_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE abonnements
+                SET statut = $1, updated_at = NOW()
+                WHERE abonnement_id = $2
+                "#
+            )
+            .bind(statut_abonnement)
+            .bind(abonnement_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE licences
+            SET statut = $1, updated_at = NOW()
+            WHERE licence_id = $2
+            "#
+        )
+        .bind(statut_licence)
+        .bind(licence_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO evenements_licence (
+                id_etablissement, licence_id, abonnement_id, type_event, message, source
+            ) VALUES ($1, $2, $3, $4, $5, $6)
+            "#
+        )
+        .bind(id_etablissement)
+        .bind(licence_id)
+        .bind(abonnement_id)
+        .bind(type_event)
+        .bind(message)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        info!("⛔ Abonnement désactivé ({}): {}", statut_abonnement, abonnement_id);
+        Ok(())
     }
 
     // ================================================================

@@ -840,17 +840,17 @@ impl LicenceService {
         .fetch_optional(&self.pool)
         .await?;
 
-        let (duree, days, prix, grace_period) = if let Some(row) = offre_row {
+        let (duree, days, prix, _grace_period) = if let Some(row) = offre_row {
             let duree: String = row.get("duree");
             let prix: i32 = row.get("prix");
             let grace_period: i32 = row.get::<Option<i32>, _>("grace_period_jours").unwrap_or(7);
             
             let days = match duree.as_str() {
-                "MENSUEL" => 30,
-                "TRIMESTRIEL" => 90,
-                "SEMESTRIEL" => 180,
-                "ANNUEL" => 365,
-                "A_VIE" => 36500,
+                "MONTHLY" => 30,
+                "QUARTERLY" => 90,
+                "SEMESTER" => 180,
+                "YEARLY" => 365,
+                "LIFETIME" => 36500,
                 _ => 30,
             };
             
@@ -859,13 +859,7 @@ impl LicenceService {
             (duree, days, prix, grace_period)
         } else {
             warn!("⚠️ Aucune offre trouvée pour '{}', utilisation des valeurs par défaut", data.plan);
-            let default_duree = match data.plan.to_lowercase().as_str() {
-                "basic" => "MENSUEL",
-                "premium" => "MENSUEL",
-                "gold" => "MENSUEL",
-                _ => "MENSUEL",
-            };
-            (default_duree.to_string(), 30, 10000, 7)
+            (crate::models::plan_codes::MONTHLY.to_string(), 30, 10000, 7)
         };
 
         let expires_at = now + Duration::days(days);
@@ -996,6 +990,19 @@ impl LicenceService {
         // Créer la licence
         let licence_uuid = Uuid::new_v4().to_string();
 
+        // ⚠️ `licences.duree` (contrat Djedje) est encore en codes français
+        // (MENSUEL/TRIMESTRIEL/...), alors que `duree` ici est déjà le code
+        // canonique anglais lu depuis `offres` — ne PAS écrire `duree` tel
+        // quel dans `licences`, il faut le convertir.
+        let duree_licence = match duree.as_str() {
+            "MONTHLY" => "MENSUEL",
+            "QUARTERLY" => "TRIMESTRIEL",
+            "SEMESTER" => "SEMESTRIEL",
+            "YEARLY" => "ANNUEL",
+            "LIFETIME" => "A_VIE",
+            _ => "MENSUEL",
+        };
+
         let _ = sqlx::query(
             r#"
             INSERT INTO licences (
@@ -1010,7 +1017,7 @@ impl LicenceService {
         .bind(&key_text_result)
         .bind(&id_etablissement)
         .bind(&expires_at_str)
-        .bind(&duree)
+        .bind(duree_licence)
         .bind(&now_str)
         .bind(&now_str)
         .execute(&self.pool)

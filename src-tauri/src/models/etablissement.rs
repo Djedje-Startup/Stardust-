@@ -214,6 +214,10 @@ impl EtablissementEncrypted {
     ///    supposition "ça ressemble à du texte imprimable", qui matchait
     ///    à tort n'importe quel JSON chiffré (base64 + JSON = toujours
     ///    composé de caractères ASCII imprimables).
+    /// ⚠️ Une erreur ici est PROPAGÉE (jamais masquée) : voir le commentaire
+    /// équivalent dans models/licence.rs::decrypt_or_raw — retomber
+    /// silencieusement sur les octets bruts en cas d'échec réel affichait
+    /// des données illisibles sans jamais signaler d'erreur ("bug endormi").
     fn decrypt_or_raw(data: &[u8], key: &[u8]) -> Result<Vec<u8>> {
         if data.is_empty() {
             return Ok(Vec::new());
@@ -222,8 +226,8 @@ impl EtablissementEncrypted {
         match SmartEncryption::decrypt_smart(data, key) {
             Ok((decrypted, _)) => Ok(decrypted),
             Err(e) => {
-                log::warn!("⚠️ Erreur déchiffrement, utilisation des données brutes: {}", e);
-                Ok(data.to_vec())
+                log::error!("❌ Échec de déchiffrement établissement (clé invalide ou donnée corrompue): {}", e);
+                Err(anyhow!("Échec de déchiffrement: {}", e))
             }
         }
     }

@@ -4,7 +4,7 @@ use ring::rand::SystemRandom;
 use base64::{Engine as _, engine::general_purpose::STANDARD as base64_engine};
 use serde_json::json;
 use chrono::{DateTime, Utc};
-use log::{info, warn, error};
+use log::{info, error};
 use std::fs;
 use std::path::PathBuf;
 

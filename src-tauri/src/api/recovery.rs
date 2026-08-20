@@ -4,9 +4,7 @@ use actix_web::{web, HttpResponse, Responder, HttpRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
-use chrono::{Utc, Duration};
-use rand::Rng;
-use log::{info, warn, error};
+use log::{info, error};
 
 use crate::models::recovery::*;
 use crate::services::recovery_service::RecoveryService;

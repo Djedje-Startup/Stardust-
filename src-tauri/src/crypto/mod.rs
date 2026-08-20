@@ -5,6 +5,7 @@ pub mod advanced_crypto;
 pub mod smart;
 pub mod crypto_key_manager;
 pub mod ed25519;
+pub mod blind_index;
 
 
 pub use advanced_crypto::{
@@ -28,3 +29,4 @@ pub use crypto_key_manager::{
     CryptoKey,
 };
 pub use ed25519::LicenseSigner;
+pub use blind_index::compute_blind_index;

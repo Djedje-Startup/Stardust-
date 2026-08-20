@@ -2,7 +2,6 @@
 use sqlx::{PgPool, Row};
 use crate::models::abonnement::Abonnement;
 use anyhow::Result;
-use log::info;
 
 /// ✅ Récupère tous les abonnements depuis PostgreSQL
 pub async fn get_all(pool: &PgPool) -> Result<Vec<Abonnement>> {

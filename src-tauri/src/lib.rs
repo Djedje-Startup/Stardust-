@@ -15,7 +15,6 @@ pub mod api;
 use tauri::Manager;
 use log::{info, error};
 use dotenv::dotenv;
-use std::sync::Arc;
 use actix_web::web;  // ✅ AJOUTÉ pour web::Data
 use crate::crypto::CryptoKeyManager;
 
@@ -64,6 +63,9 @@ pub fn run() {
             commands::abonnement::annuler_abonnement,
             commands::abonnement::renouveler_abonnement,
             commands::abonnement::get_abonnement_stats,
+            commands::abonnement::reactiver_abonnement_agence,
+            commands::abonnement::suspendre_abonnement_agence,
+            commands::abonnement::annuler_abonnement_agence,
             
             // ---- OFFRES ----
             commands::offre::get_all_offres,
@@ -158,7 +160,23 @@ pub fn run() {
                                     }
                                     
                                     app_handle.manage(pg_pool.clone());
-                                    
+
+                                    // 4bis. Base PostgreSQL PARTAGÉE avec Djedje — contrat
+                                    // abonnements/licences/evenements_licence uniquement.
+                                    // Migrations NON exécutées ici : ce schéma est géré par
+                                    // Djedje lui-même, Stardust ne fait qu'y écrire/lire.
+                                    let djedje_pool = match database::connection::init_djedje_pool().await {
+                                        Ok(djedje_pool) => {
+                                            info!("✅ PostgreSQL (Djedje) connected");
+                                            app_handle.manage(djedje_pool.clone());
+                                            Some(djedje_pool.0)
+                                        }
+                                        Err(e) => {
+                                            error!("❌ Connexion à la base Djedje (DATABASE_URL_DJEDJE) échouée: {} — réactivation/désactivation agence indisponibles", e);
+                                            None
+                                        }
+                                    };
+
                                     // 5. ✅ Initialiser le service de paiement
                                     match payment::init_payment_service(
                                         pool.clone(), 
@@ -204,14 +222,16 @@ pub fn run() {
                                     ).await {
                                         Ok(sync_service) => {
                                             info!("✅ Sync service initialized");
-                                            
+
                                             let sync_service_clone = sync_service.clone();
-                                            
+
                                             tauri::async_runtime::spawn(async move {
                                                 sync_service_clone.start_sync_loop().await;
                                             });
-                                            
-                                            let _ = sync_service;
+
+                                            // ✅ Géré comme état Tauri pour que les commandes puissent
+                                            // appeler `.trigger()` après chaque écriture locale.
+                                            app_handle.manage(sync_service);
                                         }
                                         Err(e) => {
                                             error!("❌ Sync service init failed: {}", e);
@@ -230,16 +250,21 @@ pub fn run() {
                                     }
                                     
                                     // 9. ✅ Démarrer le scheduler (vérification des expirations)
-                                    match services::abonnement::init_abonnement_service(pg_pool.clone()).await {
-                                        Ok(abonnement_service) => {
-                                            info!("🕐 Starting expiration scheduler...");
-                                            tauri::async_runtime::spawn(async move {
-                                                services::abonnement::start_scheduler(abonnement_service).await;
-                                            });
+                                    // — a besoin des DEUX bases (Stardust + Djedje).
+                                    if let Some(djedje_pool) = djedje_pool.clone() {
+                                        match services::abonnement::init_abonnement_service(pg_pool.clone(), djedje_pool).await {
+                                            Ok(abonnement_service) => {
+                                                info!("🕐 Starting expiration scheduler...");
+                                                tauri::async_runtime::spawn(async move {
+                                                    services::abonnement::start_scheduler(abonnement_service).await;
+                                                });
+                                            }
+                                            Err(e) => {
+                                                error!("❌ Abonnement service init failed: {}", e);
+                                            }
                                         }
-                                        Err(e) => {
-                                            error!("❌ Abonnement service init failed: {}", e);
-                                        }
+                                    } else {
+                                        error!("❌ Scheduler non démarré : base Djedje indisponible");
                                     }
                                     
                                     info!("✅ Établissement sync API endpoint available at /api/v1/etablissements/sync");

@@ -7,12 +7,10 @@ use sqlx::{PgPool, Row};
 use chrono::{Utc, Duration};
 use uuid::Uuid;
 use log::{info, error, warn}; 
-use std::sync::Arc;
 
-use crate::models::licence::{ActivationRequest, ActivationResponse, LicenseDetails};
-use crate::crypto::ed25519::LicenseSigner;
-use crate::crypto::{CryptoKeyManager, SmartEncryption, DataSensitivity};
-use crate::utils::ip::{cidr_contains_ip, is_ip_allowed};
+use crate::models::licence::ActivationRequest;
+use crate::crypto::{CryptoKeyManager, SmartEncryption};
+use crate::utils::ip::is_ip_allowed;
 
 // ================================================================
 // REQUÊTES

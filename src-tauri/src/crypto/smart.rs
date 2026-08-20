@@ -1,6 +1,5 @@
 // src/crypto/smart.rs - VERSION CORRIGÉE AVEC anyhow::Result
 
-use serde::{Deserialize, Serialize};
 use super::advanced_crypto::{EncryptedData, encrypt_data, decrypt_data};
 use anyhow::{Result, anyhow};
 

@@ -2,7 +2,7 @@
 use actix_web::{web, HttpResponse, Responder, HttpRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use log::{info, warn, error};
+use log::{info, warn};
 use std::env;
 
 #[derive(Debug, Deserialize)]

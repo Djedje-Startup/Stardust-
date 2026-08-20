@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use chrono::{DateTime, Utc};
-use crate::crypto::{SmartEncryption, DataSensitivity};
 use anyhow::Result;
 
 // ================================================================

@@ -2,7 +2,6 @@
 use sqlx::{SqlitePool, Row};
 use crate::models::abonnement::Abonnement;
 use anyhow::Result;
-use log::info;
 
 /// ✅ Récupère tous les abonnements non synchronisés
 pub async fn get_unsynced(pool: &SqlitePool) -> Result<Vec<Abonnement>> {

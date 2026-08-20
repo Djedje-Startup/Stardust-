@@ -1,4 +1,4 @@
-// // src/database/remote/repositories/etablissement.rs - CORRIGÉ POUR LES TYPES MIXTES
+﻿// // src/database/remote/repositories/etablissement.rs - CORRIGÉ POUR LES TYPES MIXTES
 
 // use sqlx::{PgPool, Row, Executor, Postgres};
 // use crate::models::etablissement::{Etablissement, EtablissementEncrypted};
@@ -554,7 +554,7 @@
 // src/database/remote/repositories/etablissement.rs - VERSION CORRIGÉE
 
 use sqlx::{PgPool, Row, Executor, Postgres};
-use crate::models::etablissement::{Etablissement, EtablissementEncrypted};
+use crate::models::etablissement::Etablissement;
 use crate::crypto::CryptoKeyManager;
 use anyhow::Result;
 use log::{info, error, warn};
@@ -565,67 +565,60 @@ use crate::crypto::SmartEncryption;
 // FONCTION HELPER - Déchiffrer une colonne BYTEA ou utiliser TEXT directement
 // ================================================================
 
-/// ✅ Essaye de déchiffrer une colonne BYTEA, ou utilise TEXT directement
-fn decrypt_or_use_text(row: &sqlx::postgres::PgRow, column: &str, key: &[u8]) -> String {
+/// Déchiffre une colonne BYTEA, ou lit la colonne TEXT en clair si la
+/// colonne n'est pas du type BYTEA.
+/// ⚠️ Une erreur de déchiffrement est PROPAGÉE (jamais masquée) : l'ancien
+/// comportement retombait silencieusement sur les octets chiffrés bruts
+/// convertis en "texte", ce qui affichait des données illisibles dans l'UI
+/// sans jamais signaler d'erreur claire — un bug "endormi" indétectable en
+/// usage normal (mauvaise clé de chiffrement, donnée corrompue...).
+fn decrypt_or_use_text(row: &sqlx::postgres::PgRow, column: &str, key: &[u8]) -> Result<String> {
     // ✅ Essayer de lire comme BYTEA (Vec<u8>) - données chiffrées
     if let Ok(data) = row.try_get::<Vec<u8>, _>(column) {
-        // Essayer de déchiffrer
-        match SmartEncryption::decrypt_smart(&data, key) {
-            Ok((decrypted, _)) => {
-                return String::from_utf8(decrypted).unwrap_or_default();
-            }
+        return match SmartEncryption::decrypt_smart(&data, key) {
+            Ok((decrypted, _)) => String::from_utf8(decrypted)
+                .map_err(|e| anyhow::anyhow!("Colonne {} : sortie déchiffrée non-UTF8: {}", column, e)),
             Err(e) => {
-                warn!("⚠️ Erreur déchiffrement colonne {}: {}, utilisation brute", column, e);
-                return String::from_utf8(data).unwrap_or_default();
+                error!("❌ Échec déchiffrement colonne {} (clé invalide ou donnée corrompue): {}", column, e);
+                Err(anyhow::anyhow!("Échec déchiffrement colonne {}: {}", column, e))
             }
-        }
+        };
     }
-    
+
     // ✅ Sinon, lire comme TEXT (String) - données en clair
     if let Ok(text) = row.try_get::<String, _>(column) {
         // Essayer de déchiffrer (au cas où le texte serait du JSON chiffré)
-        match SmartEncryption::decrypt_smart(text.as_bytes(), key) {
-            Ok((decrypted, _)) => {
-                return String::from_utf8(decrypted).unwrap_or(text);
-            }
-            Err(_) => {
-                return text;
-            }
-        }
+        return match SmartEncryption::decrypt_smart(text.as_bytes(), key) {
+            Ok((decrypted, _)) => Ok(String::from_utf8(decrypted).unwrap_or(text)),
+            Err(_) => Ok(text),
+        };
     }
-    
-    String::new()
+
+    Ok(String::new())
 }
 
-/// ✅ Fonction helper pour les colonnes Option
-fn decrypt_or_use_text_option(row: &sqlx::postgres::PgRow, column: &str, key: &[u8]) -> Option<String> {
-    // Essayer de lire comme BYTEA Option
+/// Variante `Option<String>` de `decrypt_or_use_text` — mêmes garanties.
+fn decrypt_or_use_text_option(row: &sqlx::postgres::PgRow, column: &str, key: &[u8]) -> Result<Option<String>> {
     if let Ok(Some(data)) = row.try_get::<Option<Vec<u8>>, _>(column) {
-        match SmartEncryption::decrypt_smart(&data, key) {
-            Ok((decrypted, _)) => {
-                return Some(String::from_utf8(decrypted).unwrap_or_default());
-            }
+        return match SmartEncryption::decrypt_smart(&data, key) {
+            Ok((decrypted, _)) => String::from_utf8(decrypted)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("Colonne {} : sortie déchiffrée non-UTF8: {}", column, e)),
             Err(e) => {
-                warn!("⚠️ Erreur déchiffrement colonne {}: {}", column, e);
-                return Some(String::from_utf8(data).unwrap_or_default());
+                error!("❌ Échec déchiffrement colonne {} (clé invalide ou donnée corrompue): {}", column, e);
+                Err(anyhow::anyhow!("Échec déchiffrement colonne {}: {}", column, e))
             }
-        }
+        };
     }
-    
-    // Sinon, lire comme TEXT Option
+
     if let Ok(Some(text)) = row.try_get::<Option<String>, _>(column) {
-        // Essayer de déchiffrer
-        match SmartEncryption::decrypt_smart(text.as_bytes(), key) {
-            Ok((decrypted, _)) => {
-                return Some(String::from_utf8(decrypted).unwrap_or(text));
-            }
-            Err(_) => {
-                return Some(text);
-            }
-        }
+        return match SmartEncryption::decrypt_smart(text.as_bytes(), key) {
+            Ok((decrypted, _)) => Ok(Some(String::from_utf8(decrypted).unwrap_or(text))),
+            Err(_) => Ok(Some(text)),
+        };
     }
-    
-    None
+
+    Ok(None)
 }
 
 // ================================================================
@@ -662,29 +655,29 @@ pub async fn get_all(
         let id_etablissement: String = row.get("id_etablissement");
         
         // ✅ Déchiffrer chaque colonne (BYTEA ou TEXT)
-        let nom = decrypt_or_use_text(&row, "nom", &key.key);
-        let sigle = decrypt_or_use_text_option(&row, "sigle", &key.key);
-        let numero_agrement = decrypt_or_use_text(&row, "numero_agrement", &key.key);
-        let numero_fiscal = decrypt_or_use_text(&row, "numero_fiscal", &key.key);
-        let registre_commerciale = decrypt_or_use_text_option(&row, "registre_commerciale", &key.key);
-        let type_etablissement = decrypt_or_use_text(&row, "type_etablissement", &key.key);
-        let statut_juridique = decrypt_or_use_text(&row, "statut_juridique", &key.key);
-        let pays = decrypt_or_use_text(&row, "pays", &key.key);
-        let region = decrypt_or_use_text(&row, "region", &key.key);
-        let ville = decrypt_or_use_text(&row, "ville", &key.key);
-        let commune = decrypt_or_use_text_option(&row, "commune", &key.key);
-        let quartier = decrypt_or_use_text_option(&row, "quartier", &key.key);
-        let adresse = decrypt_or_use_text(&row, "adresse", &key.key);
-        let code_postal = decrypt_or_use_text_option(&row, "code_postal", &key.key);
-        let telephone_principal = decrypt_or_use_text(&row, "telephone_principal", &key.key);
-        let telephone_secondaire = decrypt_or_use_text_option(&row, "telephone_secondaire", &key.key);
-        let email = decrypt_or_use_text_option(&row, "email", &key.key);
-        let site_web = decrypt_or_use_text_option(&row, "site_web", &key.key);
-        let annee_scolaire_debut = decrypt_or_use_text(&row, "annee_scolaire_debut", &key.key);
-        let annee_scolaire_fin = decrypt_or_use_text(&row, "annee_scolaire_fin", &key.key);
-        let statut = decrypt_or_use_text(&row, "statut", &key.key);
-        let date_creation = decrypt_or_use_text(&row, "date_creation", &key.key);
-        let date_modification = decrypt_or_use_text_option(&row, "date_modification", &key.key);
+        let nom = decrypt_or_use_text(&row, "nom", &key.key)?;
+        let sigle = decrypt_or_use_text_option(&row, "sigle", &key.key)?;
+        let numero_agrement = decrypt_or_use_text(&row, "numero_agrement", &key.key)?;
+        let numero_fiscal = decrypt_or_use_text(&row, "numero_fiscal", &key.key)?;
+        let registre_commerciale = decrypt_or_use_text_option(&row, "registre_commerciale", &key.key)?;
+        let type_etablissement = decrypt_or_use_text(&row, "type_etablissement", &key.key)?;
+        let statut_juridique = decrypt_or_use_text(&row, "statut_juridique", &key.key)?;
+        let pays = decrypt_or_use_text(&row, "pays", &key.key)?;
+        let region = decrypt_or_use_text(&row, "region", &key.key)?;
+        let ville = decrypt_or_use_text(&row, "ville", &key.key)?;
+        let commune = decrypt_or_use_text_option(&row, "commune", &key.key)?;
+        let quartier = decrypt_or_use_text_option(&row, "quartier", &key.key)?;
+        let adresse = decrypt_or_use_text(&row, "adresse", &key.key)?;
+        let code_postal = decrypt_or_use_text_option(&row, "code_postal", &key.key)?;
+        let telephone_principal = decrypt_or_use_text(&row, "telephone_principal", &key.key)?;
+        let telephone_secondaire = decrypt_or_use_text_option(&row, "telephone_secondaire", &key.key)?;
+        let email = decrypt_or_use_text_option(&row, "email", &key.key)?;
+        let site_web = decrypt_or_use_text_option(&row, "site_web", &key.key)?;
+        let annee_scolaire_debut = decrypt_or_use_text(&row, "annee_scolaire_debut", &key.key)?;
+        let annee_scolaire_fin = decrypt_or_use_text(&row, "annee_scolaire_fin", &key.key)?;
+        let statut = decrypt_or_use_text(&row, "statut", &key.key)?;
+        let date_creation = decrypt_or_use_text(&row, "date_creation", &key.key)?;
+        let date_modification = decrypt_or_use_text_option(&row, "date_modification", &key.key)?;
         let synced: i32 = row.get("synced");
         let sync_date: Option<String> = row.get("sync_date");
 
@@ -753,29 +746,29 @@ pub async fn get_by_id(
         let id_etablissement: String = row.get("id_etablissement");
         
         // ✅ Déchiffrer chaque colonne
-        let nom = decrypt_or_use_text(&row, "nom", &key.key);
-        let sigle = decrypt_or_use_text_option(&row, "sigle", &key.key);
-        let numero_agrement = decrypt_or_use_text(&row, "numero_agrement", &key.key);
-        let numero_fiscal = decrypt_or_use_text(&row, "numero_fiscal", &key.key);
-        let registre_commerciale = decrypt_or_use_text_option(&row, "registre_commerciale", &key.key);
-        let type_etablissement = decrypt_or_use_text(&row, "type_etablissement", &key.key);
-        let statut_juridique = decrypt_or_use_text(&row, "statut_juridique", &key.key);
-        let pays = decrypt_or_use_text(&row, "pays", &key.key);
-        let region = decrypt_or_use_text(&row, "region", &key.key);
-        let ville = decrypt_or_use_text(&row, "ville", &key.key);
-        let commune = decrypt_or_use_text_option(&row, "commune", &key.key);
-        let quartier = decrypt_or_use_text_option(&row, "quartier", &key.key);
-        let adresse = decrypt_or_use_text(&row, "adresse", &key.key);
-        let code_postal = decrypt_or_use_text_option(&row, "code_postal", &key.key);
-        let telephone_principal = decrypt_or_use_text(&row, "telephone_principal", &key.key);
-        let telephone_secondaire = decrypt_or_use_text_option(&row, "telephone_secondaire", &key.key);
-        let email = decrypt_or_use_text_option(&row, "email", &key.key);
-        let site_web = decrypt_or_use_text_option(&row, "site_web", &key.key);
-        let annee_scolaire_debut = decrypt_or_use_text(&row, "annee_scolaire_debut", &key.key);
-        let annee_scolaire_fin = decrypt_or_use_text(&row, "annee_scolaire_fin", &key.key);
-        let statut = decrypt_or_use_text(&row, "statut", &key.key);
-        let date_creation = decrypt_or_use_text(&row, "date_creation", &key.key);
-        let date_modification = decrypt_or_use_text_option(&row, "date_modification", &key.key);
+        let nom = decrypt_or_use_text(&row, "nom", &key.key)?;
+        let sigle = decrypt_or_use_text_option(&row, "sigle", &key.key)?;
+        let numero_agrement = decrypt_or_use_text(&row, "numero_agrement", &key.key)?;
+        let numero_fiscal = decrypt_or_use_text(&row, "numero_fiscal", &key.key)?;
+        let registre_commerciale = decrypt_or_use_text_option(&row, "registre_commerciale", &key.key)?;
+        let type_etablissement = decrypt_or_use_text(&row, "type_etablissement", &key.key)?;
+        let statut_juridique = decrypt_or_use_text(&row, "statut_juridique", &key.key)?;
+        let pays = decrypt_or_use_text(&row, "pays", &key.key)?;
+        let region = decrypt_or_use_text(&row, "region", &key.key)?;
+        let ville = decrypt_or_use_text(&row, "ville", &key.key)?;
+        let commune = decrypt_or_use_text_option(&row, "commune", &key.key)?;
+        let quartier = decrypt_or_use_text_option(&row, "quartier", &key.key)?;
+        let adresse = decrypt_or_use_text(&row, "adresse", &key.key)?;
+        let code_postal = decrypt_or_use_text_option(&row, "code_postal", &key.key)?;
+        let telephone_principal = decrypt_or_use_text(&row, "telephone_principal", &key.key)?;
+        let telephone_secondaire = decrypt_or_use_text_option(&row, "telephone_secondaire", &key.key)?;
+        let email = decrypt_or_use_text_option(&row, "email", &key.key)?;
+        let site_web = decrypt_or_use_text_option(&row, "site_web", &key.key)?;
+        let annee_scolaire_debut = decrypt_or_use_text(&row, "annee_scolaire_debut", &key.key)?;
+        let annee_scolaire_fin = decrypt_or_use_text(&row, "annee_scolaire_fin", &key.key)?;
+        let statut = decrypt_or_use_text(&row, "statut", &key.key)?;
+        let date_creation = decrypt_or_use_text(&row, "date_creation", &key.key)?;
+        let date_modification = decrypt_or_use_text_option(&row, "date_modification", &key.key)?;
         let synced: i32 = row.get("synced");
         let sync_date: Option<String> = row.get("sync_date");
 
@@ -844,9 +837,16 @@ where
     
     let key = key_manager.get_current_key();
     let encrypted = etab.encrypt(&key.key)?;
-    
+
+    // ✅ Index aveugles (blind index) : permettent une recherche par égalité
+    // exacte sur numero_agrement/email malgré leur chiffrement (voir
+    // crypto/blind_index.rs — corrige recovery_service.rs qui comparait une
+    // valeur en clair à du BYTEA chiffré, ce qui ne matchait jamais).
+    let numero_agrement_bidx = crate::crypto::compute_blind_index(&etab.numero_agrement, &key.key);
+    let email_bidx = etab.email.as_ref().map(|e| crate::crypto::compute_blind_index(e, &key.key));
+
     info!("📝 Upsert établissement (chiffré): {} ({})", etab.nom, id_uuid);
-    
+
     let result = sqlx::query(
         r#"
         INSERT INTO Etablissement (
@@ -855,8 +855,9 @@ where
             pays, region, ville, commune, quartier, adresse, code_postal,
             telephone_principal, telephone_secondaire, email, site_web,
             annee_scolaire_debut, annee_scolaire_fin, statut,
-            date_creation, date_modification, synced, sync_date
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+            date_creation, date_modification, synced, sync_date,
+            numero_agrement_bidx, email_bidx
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
         ON CONFLICT (id_etablissement) DO UPDATE SET
             nom = EXCLUDED.nom,
             sigle = EXCLUDED.sigle,
@@ -881,7 +882,9 @@ where
             statut = EXCLUDED.statut,
             date_modification = EXCLUDED.date_modification,
             synced = EXCLUDED.synced,
-            sync_date = EXCLUDED.sync_date
+            sync_date = EXCLUDED.sync_date,
+            numero_agrement_bidx = EXCLUDED.numero_agrement_bidx,
+            email_bidx = EXCLUDED.email_bidx
         "#
     )
     .bind(id_uuid)                                    // $1 - UUID
@@ -910,6 +913,8 @@ where
     .bind(&encrypted.date_modification)               // ✅ $24 - Option<Vec<u8>> (CHIFFRÉ)
     .bind(1)                                          // $25 - Integer
     .bind(sync_date)                                  // $26 - Option<DateTime<Utc>> (EN CLAIR - TIMESTAMPTZ)
+    .bind(numero_agrement_bidx)                       // $27 - Vec<u8> (blind index)
+    .bind(email_bidx)                                 // $28 - Option<Vec<u8>> (blind index)
     .execute(executor)
     .await;
 
@@ -1006,29 +1011,29 @@ pub async fn get_updated_since(
         let id_etablissement: String = row.get("id_etablissement");
         
         // ✅ Déchiffrer chaque colonne
-        let nom = decrypt_or_use_text(&row, "nom", &key.key);
-        let sigle = decrypt_or_use_text_option(&row, "sigle", &key.key);
-        let numero_agrement = decrypt_or_use_text(&row, "numero_agrement", &key.key);
-        let numero_fiscal = decrypt_or_use_text(&row, "numero_fiscal", &key.key);
-        let registre_commerciale = decrypt_or_use_text_option(&row, "registre_commerciale", &key.key);
-        let type_etablissement = decrypt_or_use_text(&row, "type_etablissement", &key.key);
-        let statut_juridique = decrypt_or_use_text(&row, "statut_juridique", &key.key);
-        let pays = decrypt_or_use_text(&row, "pays", &key.key);
-        let region = decrypt_or_use_text(&row, "region", &key.key);
-        let ville = decrypt_or_use_text(&row, "ville", &key.key);
-        let commune = decrypt_or_use_text_option(&row, "commune", &key.key);
-        let quartier = decrypt_or_use_text_option(&row, "quartier", &key.key);
-        let adresse = decrypt_or_use_text(&row, "adresse", &key.key);
-        let code_postal = decrypt_or_use_text_option(&row, "code_postal", &key.key);
-        let telephone_principal = decrypt_or_use_text(&row, "telephone_principal", &key.key);
-        let telephone_secondaire = decrypt_or_use_text_option(&row, "telephone_secondaire", &key.key);
-        let email = decrypt_or_use_text_option(&row, "email", &key.key);
-        let site_web = decrypt_or_use_text_option(&row, "site_web", &key.key);
-        let annee_scolaire_debut = decrypt_or_use_text(&row, "annee_scolaire_debut", &key.key);
-        let annee_scolaire_fin = decrypt_or_use_text(&row, "annee_scolaire_fin", &key.key);
-        let statut = decrypt_or_use_text(&row, "statut", &key.key);
-        let date_creation = decrypt_or_use_text(&row, "date_creation", &key.key);
-        let date_modification = decrypt_or_use_text_option(&row, "date_modification", &key.key);
+        let nom = decrypt_or_use_text(&row, "nom", &key.key)?;
+        let sigle = decrypt_or_use_text_option(&row, "sigle", &key.key)?;
+        let numero_agrement = decrypt_or_use_text(&row, "numero_agrement", &key.key)?;
+        let numero_fiscal = decrypt_or_use_text(&row, "numero_fiscal", &key.key)?;
+        let registre_commerciale = decrypt_or_use_text_option(&row, "registre_commerciale", &key.key)?;
+        let type_etablissement = decrypt_or_use_text(&row, "type_etablissement", &key.key)?;
+        let statut_juridique = decrypt_or_use_text(&row, "statut_juridique", &key.key)?;
+        let pays = decrypt_or_use_text(&row, "pays", &key.key)?;
+        let region = decrypt_or_use_text(&row, "region", &key.key)?;
+        let ville = decrypt_or_use_text(&row, "ville", &key.key)?;
+        let commune = decrypt_or_use_text_option(&row, "commune", &key.key)?;
+        let quartier = decrypt_or_use_text_option(&row, "quartier", &key.key)?;
+        let adresse = decrypt_or_use_text(&row, "adresse", &key.key)?;
+        let code_postal = decrypt_or_use_text_option(&row, "code_postal", &key.key)?;
+        let telephone_principal = decrypt_or_use_text(&row, "telephone_principal", &key.key)?;
+        let telephone_secondaire = decrypt_or_use_text_option(&row, "telephone_secondaire", &key.key)?;
+        let email = decrypt_or_use_text_option(&row, "email", &key.key)?;
+        let site_web = decrypt_or_use_text_option(&row, "site_web", &key.key)?;
+        let annee_scolaire_debut = decrypt_or_use_text(&row, "annee_scolaire_debut", &key.key)?;
+        let annee_scolaire_fin = decrypt_or_use_text(&row, "annee_scolaire_fin", &key.key)?;
+        let statut = decrypt_or_use_text(&row, "statut", &key.key)?;
+        let date_creation = decrypt_or_use_text(&row, "date_creation", &key.key)?;
+        let date_modification = decrypt_or_use_text_option(&row, "date_modification", &key.key)?;
         let synced: i32 = row.get("synced");
         let sync_date: Option<String> = row.get("sync_date");
 

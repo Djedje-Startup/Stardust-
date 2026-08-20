@@ -10,6 +10,6 @@ use sqlx::PgPool;
 use anyhow::Result;
 use std::sync::Arc;
 
-pub async fn init_abonnement_service(pool: PgPool) -> Result<Arc<AbonnementService>> {
-    Ok(Arc::new(AbonnementService::new(pool)))
+pub async fn init_abonnement_service(pool: PgPool, djedje_pool: PgPool) -> Result<Arc<AbonnementService>> {
+    Ok(Arc::new(AbonnementService::new(pool, djedje_pool)))
 }

@@ -4,7 +4,6 @@ use sqlx::SqlitePool;
 use crate::models::licence::LicenceAllowedIp;
 use crate::crypto::CryptoKeyManager;
 use crate::utils::error::AppError;
-use crate::utils::ip::is_ip_allowed;
 use log::{info, warn};
 
 // ✅ Importer le module licence directement

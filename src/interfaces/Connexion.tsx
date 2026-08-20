@@ -76,7 +76,7 @@ export default function Login({ onLogin }: LoginProps) {
         {/* Left content */}
         <div className="flex-1 flex flex-col justify-center px-[72px] py-16 relative z-[2]">
           <div className="flex items-center gap-3.5 mb-[52px]">
-            <img src="/LogoStardust.png" alt="Stardust" className="w-11 h-11 object-contain" />
+            <img src="/stardustlogo.png" alt="Stardust" className="w-11 h-11 object-contain" />
             <span className="font-['Syne'] text-2xl font-extrabold text-[#e6edf3] tracking-tighter">Stardust</span>
           </div>
           <div className="mb-5">

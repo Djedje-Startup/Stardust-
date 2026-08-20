@@ -2,7 +2,6 @@
 use std::sync::Arc;
 use tokio::time;
 use log::{info, error, warn};
-use uuid::Uuid;
 
 use super::service::AbonnementService;
 

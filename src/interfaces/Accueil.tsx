@@ -140,7 +140,7 @@ export default function Accueil({ onLogout }: AccueilProps) {
       <nav className={`fixed top-0 left-0 bottom-0 z-[100] flex flex-col overflow-y-auto overflow-x-hidden transition-all duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] bg-[#0d1117] border-r border-[#21262d] ${navOpen ? 'translate-x-0' : isMobile ? '-translate-x-full' : 'translate-x-0'} ${navCollapsed && !isMobile ? 'w-[80px]' : 'w-[280px]'}`}>
         <div className="relative border-b border-[#21262d]">
           <div className={`flex items-center gap-3 min-h-[72px] ${navCollapsed && !isMobile ? 'justify-center px-0 py-5' : 'p-5'}`}>
-            <img src="/LogoStardust.png" alt="Stardust Logo" className="w-9 h-9 object-contain transition-transform duration-200 hover:scale-105" />
+            <img src="/stardustlogo.png" alt="Stardust Logo" className="w-9 h-9 object-contain transition-transform duration-200 hover:scale-105" />
             {(!navCollapsed || isMobile) && (
               <span className="font-semibold text-lg tracking-tight text-white whitespace-nowrap">Stardust</span>
             )}

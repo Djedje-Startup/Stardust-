@@ -17,19 +17,53 @@ use std::sync::Arc;
 use crate::payment::service::PaymentService;
 use crate::crypto::CryptoKeyManager;
 
+async fn health() -> impl actix_web::Responder {
+    web::Json(serde_json::json!({ "status": "ok" }))
+}
+
 pub async fn start_api(
     pool: PgPool,
     payment_service: Arc<PaymentService>,
     key_manager: web::Data<CryptoKeyManager>,  // ✅ AJOUTÉ
 ) -> std::io::Result<()> {
-    info!("🚀 Starting Stardust API on port 8080...");
-    
+    // ✅ Port configurable : beaucoup de plateformes d'hébergement managées
+    // (Railway, Render, Fly.io...) injectent PORT et attendent qu'on l'écoute.
+    // Par défaut 8080 pour ne rien changer au comportement existant.
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let bind_addr = format!("0.0.0.0:{}", port);
+
+    // ✅ Origines CORS configurables : ALLOWED_ORIGINS="https://djedje.exemple.com,https://autre.exemple.com"
+    // Non définie/vide -> comportement actuel inchangé (toute origine acceptée),
+    // pratique tant qu'on n'a pas encore décidé où Djedje sera hébergé. À
+    // resserrer via cette variable d'env (sans recompiler) une fois les
+    // origines de prod connues.
+    let allowed_origins: Vec<String> = std::env::var("ALLOWED_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if allowed_origins.is_empty() {
+        info!("🚀 Starting Stardust API on {} (CORS: toute origine acceptée — définir ALLOWED_ORIGINS pour restreindre)...", bind_addr);
+    } else {
+        info!("🚀 Starting Stardust API on {} (CORS restreint à {} origine(s))...", bind_addr, allowed_origins.len());
+    }
+
     HttpServer::new(move || {
-        let cors = Cors::default()
-            .allow_any_origin()
-            .allow_any_method()
-            .allow_any_header()
-            .max_age(3600);
+        let cors = if allowed_origins.is_empty() {
+            Cors::default().allow_any_origin()
+        } else {
+            allowed_origins
+                .iter()
+                .fold(Cors::default(), |c, origin| c.allowed_origin(origin))
+        }
+        .allow_any_method()
+        .allow_any_header()
+        .max_age(3600);
 
         App::new()
             .wrap(cors)
@@ -37,6 +71,9 @@ pub async fn start_api(
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(payment_service.clone()))
             .app_data(key_manager.clone())  // ✅ AJOUTÉ
+            // ✅ Health-check pour les plateformes d'hébergement / Docker /
+            // load-balancers — hors du scope /api/v1 (pas d'auth requise).
+            .route("/health", web::get().to(health))
             .service(
                 web::scope("/api/v1")
                     .route("/auth/verify", web::post().to(auth::verify_api_key))
@@ -61,7 +98,7 @@ pub async fn start_api(
                     )
             )
     })
-    .bind("0.0.0.0:8080")?
+    .bind(&bind_addr)?
     .run()
     .await
 }

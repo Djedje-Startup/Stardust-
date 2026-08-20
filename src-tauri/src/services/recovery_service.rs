@@ -5,11 +5,11 @@ use sqlx::Row;
 use chrono::{Utc, Duration};
 use rand::Rng;
 use anyhow::Result;
-use log::{info, warn, error};
+use log::info;
 use serde_json::json;
 
 use crate::models::recovery::*;
-use crate::crypto::{CryptoKeyManager, SmartEncryption, DataSensitivity};  // ✅ AJOUTÉ
+use crate::crypto::{CryptoKeyManager, SmartEncryption};  // ✅ AJOUTÉ
 
 pub struct RecoveryService {
     pool: PgPool,
@@ -32,10 +32,16 @@ impl RecoveryService {
     ) -> Result<RecoveryInitResponse> {
         info!("🔍 Initiation récupération: {}", identifier);
 
-        // ✅ 1. Vérifier l'identifiant
+        // ✅ 1. Vérifier l'identifiant via l'index aveugle (numero_agrement/email
+        // sont chiffrés en BYTEA — comparer directement à une valeur en clair ne
+        // matche jamais, voir crypto/blind_index.rs). C'était le bug d'origine :
+        // cette recherche ne fonctionnait donc jamais, silencieusement.
+        let key = self.key_manager.get_current_key();
+        let identifier_bidx = crate::crypto::compute_blind_index(identifier, &key.key);
+
         let row = sqlx::query(
             r#"
-            SELECT 
+            SELECT
                 e.id_etablissement,
                 e.nom,
                 e.ville,
@@ -45,27 +51,41 @@ impl RecoveryService {
                 l.date_expiration
             FROM Etablissement e
             JOIN licences l ON l.id_etablissement = e.id_etablissement
-            WHERE 
-                (e.numero_agrement = $1 OR e.email_principal = $1)
+            WHERE
+                (e.numero_agrement_bidx = $1 OR e.email_bidx = $1)
                 AND e.statut = 'ACTIF'
                 AND l.statut = 'ACTIVE'
             LIMIT 1
             "#
         )
-        .bind(identifier)
+        .bind(&identifier_bidx)
         .fetch_optional(&self.pool)
         .await?;
 
         let (etablissement_id, nom, ville, numero_agrement, plan, statut_licence, date_expiration) = match row {
-            Some(r) => (
-                r.get::<String, _>("id_etablissement"),
-                r.get::<String, _>("nom"),
-                r.get::<String, _>("ville"),
-                r.get::<String, _>("numero_agrement"),
-                r.get::<String, _>("plan"),
-                r.get::<String, _>("statut_licence"),
-                r.get::<chrono::DateTime<chrono::Utc>, _>("date_expiration"),
-            ),
+            Some(r) => {
+                // ✅ nom/ville/numero_agrement sont chiffrés (BYTEA) — il faut les
+                // déchiffrer, jamais les lire comme String directement (ça
+                // échouerait de toute façon : type BYTEA incompatible avec TEXT).
+                let nom_bytes: Vec<u8> = r.get("nom");
+                let ville_bytes: Vec<u8> = r.get("ville");
+                let numero_agrement_bytes: Vec<u8> = r.get("numero_agrement");
+
+                let decrypt = |bytes: &[u8]| -> Result<String> {
+                    let (decrypted, _) = SmartEncryption::decrypt_smart(bytes, &key.key)?;
+                    String::from_utf8(decrypted).map_err(|e| anyhow::anyhow!("UTF-8 invalide: {}", e))
+                };
+
+                (
+                    r.get::<String, _>("id_etablissement"),
+                    decrypt(&nom_bytes)?,
+                    decrypt(&ville_bytes)?,
+                    decrypt(&numero_agrement_bytes)?,
+                    r.get::<String, _>("plan"),
+                    r.get::<String, _>("statut_licence"),
+                    r.get::<chrono::DateTime<chrono::Utc>, _>("date_expiration"),
+                )
+            }
             None => {
                 return Ok(RecoveryInitResponse {
                     success: false,

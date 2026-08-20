@@ -177,7 +177,7 @@ pub async fn upsert(
     etab: &Etablissement,
     key_manager: &CryptoKeyManager,
 ) -> Result<()> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let _now = chrono::Utc::now().to_rfc3339();
     
     // ✅ Générer un ID si vide
     let id_etablissement = if etab.id_etablissement.is_empty() {

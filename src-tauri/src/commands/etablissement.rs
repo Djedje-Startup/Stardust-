@@ -4,7 +4,7 @@ use tauri::command;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use sqlx::Row;
-use log::{info, error, warn};
+use log::{info, error};
 use crate::crypto::CryptoKeyManager;
 
 use crate::models::etablissement::{Etablissement, EtablissementEncrypted};
@@ -16,58 +16,6 @@ use crate::models::etablissement::{Etablissement, EtablissementEncrypted};
 const VALID_TYPE_ETABLISSEMENT: [&str; 3] = ["PUBLIC", "PRIVE", "MIXTE"];
 const VALID_STATUT_JURIDIQUE: [&str; 5] = ["SARL", "SA", "ASSOCIATION", "GIE", "AUTRE"];
 const VALID_STATUT: [&str; 3] = ["ACTIF", "INACTIF", "EN_ATTENTE"];
-
-/// ✅ Valide les données d'un établissement
-fn validate_etablissement(etab: &Etablissement) -> Result<(), String> {
-    if !VALID_TYPE_ETABLISSEMENT.contains(&etab.type_etablissement.as_str()) {
-        return Err(format!(
-            "type_etablissement '{}' invalide. Valeurs acceptées: {:?}",
-            etab.type_etablissement, VALID_TYPE_ETABLISSEMENT
-        ));
-    }
-    
-    if !VALID_STATUT_JURIDIQUE.contains(&etab.statut_juridique.as_str()) {
-        return Err(format!(
-            "statut_juridique '{}' invalide. Valeurs acceptées: {:?}",
-            etab.statut_juridique, VALID_STATUT_JURIDIQUE
-        ));
-    }
-    
-    if !VALID_STATUT.contains(&etab.statut.as_str()) {
-        return Err(format!(
-            "statut '{}' invalide. Valeurs acceptées: {:?}",
-            etab.statut, VALID_STATUT
-        ));
-    }
-    
-    Ok(())
-}
-
-/// ✅ Normalise les valeurs pour correspondre aux CHECK constraints
-fn normalize_etablissement(mut etab: Etablissement) -> Etablissement {
-    // Mettre en majuscules
-    etab.type_etablissement = etab.type_etablissement.to_uppercase();
-    etab.statut_juridique = etab.statut_juridique.to_uppercase();
-    etab.statut = etab.statut.to_uppercase();
-    
-    // Vérifier et corriger si nécessaire
-    if !VALID_TYPE_ETABLISSEMENT.contains(&etab.type_etablissement.as_str()) {
-        warn!("⚠️ type_etablissement '{}' corrigé en 'PRIVE'", etab.type_etablissement);
-        etab.type_etablissement = "PRIVE".to_string();
-    }
-    
-    if !VALID_STATUT_JURIDIQUE.contains(&etab.statut_juridique.as_str()) {
-        warn!("⚠️ statut_juridique '{}' corrigé en 'AUTRE'", etab.statut_juridique);
-        etab.statut_juridique = "AUTRE".to_string();
-    }
-    
-    if !VALID_STATUT.contains(&etab.statut.as_str()) {
-        warn!("⚠️ statut '{}' corrigé en 'ACTIF'", etab.statut);
-        etab.statut = "ACTIF".to_string();
-    }
-    
-    etab
-}
 
 // ================================================================
 // COMMANDE - Récupérer tous les établissements
@@ -182,15 +130,17 @@ pub async fn get_all_etablissements(
 
 #[command]
 pub async fn force_sync_etablissements(
-    _pool: tauri::State<'_, SqlitePool>,
-    _key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("🔄 Force sync des établissements (Stardust)");
-    
-    // TODO: Implémenter la sync forcée
+
+    // ✅ Réveille immédiatement la boucle de sync au lieu d'attendre le
+    // prochain tick périodique — c'était un stub avant (aucun effet réel).
+    sync_service.trigger();
+
     Ok(json!({
         "success": true,
-        "message": "Synchronisation forcée lancée (à implémenter)"
+        "message": "Synchronisation déclenchée"
     }))
 }
 

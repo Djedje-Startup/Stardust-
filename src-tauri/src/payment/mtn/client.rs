@@ -2,16 +2,15 @@
 
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};  // ← AJOUTER
-use serde_json::json;
 use uuid::Uuid;
-use base64::{Engine as _, engine::general_purpose::STANDARD as base64};
+use base64::{Engine as _, engine::general_purpose::STANDARD as base64_engine};
 use log::{info, debug, error};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use chrono::{Utc, Duration};  // ← AJOUTER
 
 use super::config::MtnConfig;  // ← AJOUTER
-use super::models::*;          // ← AJOUTER
+          // ← AJOUTER
 
 // ================================================================
 // TOKEN CACHE
@@ -27,6 +26,10 @@ pub struct TokenCache {
 // MODÈLES CORRESPONDANT EXACTEMENT À LA DOC
 // ================================================================
 
+// Les noms de champs suivent exactement le contrat JSON de l'API MTN Mobile
+// Money (camelCase imposé par MTN) — ne pas renommer en snake_case sans
+// #[serde(rename)], sous peine de casser les requêtes envoyées à MTN.
+#[allow(non_snake_case)]
 #[derive(Debug, Serialize, Deserialize)]  // ← AJOUTER Deserialize
 pub struct RequestToPayRequest {
     pub amount: String,
@@ -37,6 +40,7 @@ pub struct RequestToPayRequest {
     pub payeeNote: String,
 }
 
+#[allow(non_snake_case)]
 #[derive(Debug, Serialize, Deserialize, Clone)]  // ← AJOUTER Deserialize + Clone
 pub struct Payer {
     pub partyIdType: String,
@@ -88,7 +92,7 @@ impl MtnClient {
         let url = format!("{}/collection/token/", self.config.base_url);
         
         let credentials = format!("{}:{}", self.config.api_user, self.config.api_key);
-        let auth_header = format!("Basic {}", base64::encode(credentials));
+        let auth_header = format!("Basic {}", base64_engine.encode(credentials));
 
         let response = self.client
             .post(&url)

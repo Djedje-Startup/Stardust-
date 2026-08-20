@@ -131,9 +131,15 @@ impl ActivationKey {
 // ================================================================
 
 impl ActivationKeyEncrypted {
-    /// ✅ CORRIGÉ : on tente TOUJOURS le vrai déchiffrement en
-    /// premier, sans AUCUNE heuristique. Ne retombe sur les octets
-    /// bruts qu'en cas d'échec réel de SmartEncryption::decrypt_smart.
+    /// ✅ Tente TOUJOURS le vrai déchiffrement, sans AUCUNE heuristique.
+    /// ⚠️ Une erreur ici est PROPAGÉE (jamais masquée) : un ancien
+    /// comportement retombait silencieusement sur les octets bruts en cas
+    /// d'échec réel (mauvaise clé, donnée corrompue), ce qui affichait des
+    /// données illisibles dans l'UI sans jamais signaler d'erreur claire —
+    /// un bug "endormi" indétectable en usage normal. Tous les appelants de
+    /// `decrypt()` gèrent déjà correctement un `Result` (échec de la
+    /// commande Tauri concernée, ou enregistrement ignoré + log), donc
+    /// propager est sans danger.
     fn decrypt_or_raw(data: &[u8], key: &[u8]) -> Result<Vec<u8>> {
         if data.is_empty() {
             return Ok(Vec::new());
@@ -142,8 +148,8 @@ impl ActivationKeyEncrypted {
         match SmartEncryption::decrypt_smart(data, key) {
             Ok((decrypted, _)) => Ok(decrypted),
             Err(e) => {
-                log::warn!("⚠️ Erreur déchiffrement, utilisation des données brutes: {}", e);
-                Ok(data.to_vec())
+                log::error!("❌ Échec de déchiffrement (clé invalide ou donnée corrompue): {}", e);
+                Err(anyhow!("Échec de déchiffrement: {}", e))
             }
         }
     }

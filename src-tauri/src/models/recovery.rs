@@ -2,7 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
-use uuid::Uuid;
 
 // ================================================================
 // REQUÊTES (EN CLAIR)
@@ -55,7 +54,7 @@ pub struct RecoveryDeviceInfoEncrypted {
 
 impl RecoveryCompleteEncryptedRequest {
     pub fn decrypt(&self, key: &[u8]) -> Result<RecoveryCompleteRequest, Box<dyn std::error::Error>> {
-        use crate::crypto::{SmartEncryption, DataSensitivity};
+        use crate::crypto::SmartEncryption;
         
         let (etablissement_id, _) = SmartEncryption::decrypt_smart(&self.etablissement_id, key)?;
         let etablissement_id = String::from_utf8(etablissement_id)?;

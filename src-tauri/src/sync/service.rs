@@ -3,7 +3,7 @@
 use sqlx::{SqlitePool, PgPool};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use log::{info, error, warn};
 use anyhow::Result;
 
@@ -14,6 +14,13 @@ pub struct SyncService {
     engine: Arc<SyncEngine>,
     is_running: Arc<Mutex<bool>>,
     interval_minutes: u64,
+    /// ✅ Permet de réveiller IMMÉDIATEMENT la boucle de sync depuis
+    /// n'importe quelle commande Tauri (voir `trigger()`), au lieu d'attendre
+    /// le prochain tick périodique. C'est ce qui manquait : auparavant, la
+    /// seule sync qui se produisait réellement était celle du tout premier
+    /// tick au démarrage de l'app — d'où le besoin de relancer `tauri dev`
+    /// pour voir une modification propagée vers PostgreSQL.
+    wake: Arc<Notify>,
 }
 
 impl SyncService {
@@ -25,16 +32,25 @@ impl SyncService {
     ) -> Self {
         // ✅ Passer key_manager à SyncEngine
         let engine = Arc::new(SyncEngine::new(local, remote, key_manager));
-        
+
         Self {
             engine,
             is_running: Arc::new(Mutex::new(false)),
             interval_minutes,
+            wake: Arc::new(Notify::new()),
         }
     }
 
-    /// ✅ Démarre la boucle de synchronisation périodique
-    /// ✅ CORRIGÉ: Ajout d'un backoff exponentiel en cas d'erreur
+    /// ✅ Réveille immédiatement la boucle de sync (appelé après chaque
+    /// écriture locale significative). Non-bloquant : se contente de poser
+    /// un signal, la sync elle-même tourne dans la boucle de fond.
+    pub fn trigger(&self) {
+        self.wake.notify_one();
+    }
+
+    /// ✅ Démarre la boucle de synchronisation — réactive à la fois au tick
+    /// périodique (filet de sécurité) ET à `trigger()` (réaction immédiate à
+    /// une modification locale). CORRIGÉ: backoff exponentiel en cas d'erreur.
     pub async fn start_sync_loop(&self) {
         let mut is_running = self.is_running.lock().await;
         if *is_running {
@@ -44,23 +60,28 @@ impl SyncService {
         *is_running = true;
         drop(is_running);
 
-        info!("🔄 Starting sync loop (every {} min)", self.interval_minutes);
-        
+        info!("🔄 Starting sync loop (every {} min, + déclenchement immédiat sur modification)", self.interval_minutes);
+
         let self_clone = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(
                 Duration::from_secs(self_clone.interval_minutes * 60)
             );
-            
+
             // ✅ Backoff exponentiel en cas d'erreur
             let mut backoff_seconds = 5;
             const MAX_BACKOFF_SECONDS: u64 = 300; // 5 minutes max
-            
+
             loop {
-                interval.tick().await;
-                
-                info!("⏰ Sync interval triggered");
-                
+                tokio::select! {
+                    _ = interval.tick() => {
+                        info!("⏰ Sync interval triggered");
+                    }
+                    _ = self_clone.wake.notified() => {
+                        info!("⚡ Sync déclenchée immédiatement (modification locale détectée)");
+                    }
+                }
+
                 match self_clone.engine.full_sync().await {
                     Ok((uploaded, downloaded)) => {
                         info!("✅ Sync successful: {} uploadés, {} downloadés", uploaded, downloaded);
@@ -69,11 +90,11 @@ impl SyncService {
                     }
                     Err(e) => {
                         error!("❌ Sync failed: {}", e);
-                        
+
                         // ✅ Backoff exponentiel
                         warn!("⏳ Attente de {} secondes avant de réessayer...", backoff_seconds);
                         tokio::time::sleep(Duration::from_secs(backoff_seconds)).await;
-                        
+
                         // ✅ Augmenter le backoff (double, jusqu'au max)
                         backoff_seconds = std::cmp::min(backoff_seconds * 2, MAX_BACKOFF_SECONDS);
                     }
@@ -150,6 +171,7 @@ impl Clone for SyncService {
             engine: self.engine.clone(),
             is_running: self.is_running.clone(),
             interval_minutes: self.interval_minutes,
+            wake: self.wake.clone(),
         }
     }
 }

@@ -36,6 +36,62 @@ interface ActivationKey {
   }>;
 }
 
+// ✅ Forme brute renvoyée par la commande Tauri `get_all_licences` (snake_case,
+// reflète exactement la struct Rust ActivationKey + le champ nom_etablissement
+// ajouté côté backend). Ne PAS utiliser directement dans l'UI — passer par
+// mapActivationKey ci-dessous, sans quoi tous les champs sont `undefined`
+// (school, key, hwLock... n'existent pas sur cette forme).
+interface RawActivationKey {
+  id: number;
+  key_text: string;
+  school_name: string;
+  nom_etablissement?: string | null;
+  plan: string;
+  status: ActivationKey["status"];
+  created_at: string;
+  expires_at: string;
+  uses: number;
+  hw_lock: number;
+  two_fa: number;
+  ip_restrict: number;
+  fingerprint: string | null;
+  sec_score: number;
+  revocations: number;
+  key_hash: string;
+  activation_method: ActivationKey["activationMethod"];
+}
+
+function mapActivationKey(raw: RawActivationKey): ActivationKey {
+  return {
+    id: raw.id,
+    key: raw.key_text,
+    // ✅ Nom déchiffré de l'établissement — c'était absent auparavant
+    // (le backend ne renvoyait que id_etablissement, un UUID).
+    school: raw.nom_etablissement || raw.school_name || "Établissement inconnu",
+    plan: raw.plan,
+    status: raw.status,
+    created: raw.created_at,
+    expires: raw.expires_at,
+    uses: raw.uses,
+    // ⚠️ Pas encore suivi par clé côté backend — valeur par défaut pour
+    // éviter une division par zéro dans la barre d'utilisation.
+    maxUses: 5,
+    hwLock: raw.hw_lock === 1,
+    twoFa: raw.two_fa === 1,
+    ipRestrict: raw.ip_restrict === 1,
+    fingerprint: raw.fingerprint || "",
+    // ⚠️ Colonnes DB existantes (last_used, city) mais pas encore exposées
+    // par la struct Rust ActivationKey / la requête get_all_licences.
+    lastUsed: "",
+    city: "",
+    secScore: raw.sec_score,
+    revocations: raw.revocations,
+    hash: raw.key_hash,
+    activationMethod: raw.activation_method,
+    events: [],
+  };
+}
+
 interface Offre {
   offre_id: string;
   code: string;
@@ -438,9 +494,9 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
   const loadLicences = async () => {
     try {
       setLoading(true);
-      const result = await invoke<ActivationKey[]>('get_all_licences');
+      const result = await invoke<RawActivationKey[]>('get_all_licences');
       console.log('📋 Licences chargées:', result);
-      setKeys(Array.isArray(result) ? result : []);
+      setKeys(Array.isArray(result) ? result.map(mapActivationKey) : []);
     } catch (error) {
       console.error('❌ Erreur de chargement:', error);
       showToast('❌ Erreur de chargement des licences', 'red');

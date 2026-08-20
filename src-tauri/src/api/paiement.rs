@@ -50,7 +50,7 @@ pub struct InitierPaiementResponse {
 pub async fn initier(
     req: web::Json<InitierPaiementRequest>,
     pool: web::Data<PgPool>,
-    payment_service: web::Data<Arc<PaymentService>>,
+    _payment_service: web::Data<Arc<PaymentService>>,
 ) -> impl Responder {
     info!("💳 Initier paiement: {} FCFA via {}", req.montant, req.methode);
     

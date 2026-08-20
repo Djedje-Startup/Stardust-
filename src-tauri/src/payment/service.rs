@@ -1,6 +1,5 @@
 // src/payment/service.rs
 use sqlx::{SqlitePool, PgPool};
-use std::sync::Arc;
 use crate::payment::mtn::MtnClient;
 use crate::payment::mtn::MtnConfig;
 use crate::payment::airtel::AirtelClient;

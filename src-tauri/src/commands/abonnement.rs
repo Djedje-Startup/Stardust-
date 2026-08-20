@@ -2,16 +2,17 @@
 
 use tauri::command;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::{SqlitePool, PgPool};
 use sqlx::Row;
 use log::{info, error, warn};
 use uuid::Uuid;
 use chrono::Utc;
 
-use crate::models::abonnement::{Abonnement, CreateAbonnementRequest, UpdateAbonnementRequest, AbonnementWithEtablissement};
+use crate::models::abonnement::{CreateAbonnementRequest, UpdateAbonnementRequest, AbonnementWithEtablissement};
 use crate::crypto::CryptoKeyManager;
 use crate::crypto::SmartEncryption;  // ✅ AJOUTÉ
-use crate::models::etablissement::EtablissementEncrypted;
+use crate::services::abonnement::AbonnementService;
+use crate::database::connection::DjedjePool;
 
 // ================================================================
 // FONCTION UTILITAIRE - Déchiffrer le nom de l'établissement
@@ -294,6 +295,7 @@ pub async fn get_abonnement_by_id(
 pub async fn create_abonnement(
     request: CreateAbonnementRequest,
     pool: tauri::State<'_, SqlitePool>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("🆕 Créer abonnement pour établissement: {}", request.id_etablissement);
     
@@ -355,7 +357,8 @@ pub async fn create_abonnement(
     .map_err(|e| e.to_string())?;
 
     info!("✅ Abonnement créé: {}", abonnement_id);
-    
+    sync_service.trigger();
+
     Ok(json!({
         "success": true,
         "message": "Abonnement créé",
@@ -369,6 +372,7 @@ pub async fn update_abonnement(
     abonnement_id: String,
     request: UpdateAbonnementRequest,
     pool: tauri::State<'_, SqlitePool>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("📝 Mettre à jour abonnement: {}", abonnement_id);
     
@@ -425,6 +429,7 @@ pub async fn update_abonnement(
         .execute(&*pool)
         .await
         .map_err(|e| e.to_string())?;
+    sync_service.trigger();
 
     Ok(json!({
         "success": true,
@@ -436,9 +441,10 @@ pub async fn update_abonnement(
 pub async fn annuler_abonnement(
     abonnement_id: String,
     pool: tauri::State<'_, SqlitePool>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("⛔ Annuler abonnement: {}", abonnement_id);
-    
+
     sqlx::query(
         r#"
         UPDATE abonnements
@@ -452,6 +458,7 @@ pub async fn annuler_abonnement(
     .execute(&*pool)
     .await
     .map_err(|e| e.to_string())?;
+    sync_service.trigger();
 
     Ok(json!({
         "success": true,
@@ -556,5 +563,94 @@ pub async fn get_abonnement_stats(
             "plans": plans
         }
     }))
-    
+
+}
+
+// ================================================================
+// RÉACTIVATION / DÉSACTIVATION AGENCE — écrivent DIRECTEMENT dans la base
+// PostgreSQL partagée avec Djedje (abonnements + licences + evenements_licence,
+// dans une seule transaction), pour une propagation en temps réel sans
+// redémarrage côté Djedje (qui relit cette base toutes les ~3 minutes, plus
+// une reprise immédiate à la reconnexion).
+// ================================================================
+
+/// ✅ Réactive un abonnement après paiement reçu à l'agence.
+#[command]
+pub async fn reactiver_abonnement_agence(
+    abonnement_id: String,
+    pool: tauri::State<'_, PgPool>,
+    djedje_pool: tauri::State<'_, DjedjePool>,
+) -> Result<Value, String> {
+    info!("🔄 Réactivation agence demandée pour l'abonnement: {}", abonnement_id);
+
+    let id = Uuid::parse_str(&abonnement_id)
+        .map_err(|e| format!("abonnement_id invalide: {}", e))?;
+
+    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone());
+    service
+        .reactiver_abonnement(id, "stardust")
+        .await
+        .map_err(|e| {
+            error!("❌ Erreur réactivation agence: {:?}", e);
+            e.to_string()
+        })?;
+
+    Ok(json!({
+        "success": true,
+        "message": "Abonnement réactivé"
+    }))
+}
+
+/// ✅ Suspend un abonnement depuis l'agence (paiement en retard, litige, etc.).
+#[command]
+pub async fn suspendre_abonnement_agence(
+    abonnement_id: String,
+    pool: tauri::State<'_, PgPool>,
+    djedje_pool: tauri::State<'_, DjedjePool>,
+) -> Result<Value, String> {
+    info!("⏸️ Suspension agence demandée pour l'abonnement: {}", abonnement_id);
+
+    let id = Uuid::parse_str(&abonnement_id)
+        .map_err(|e| format!("abonnement_id invalide: {}", e))?;
+
+    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone());
+    service
+        .desactiver_abonnement(id, "SUSPENDU", "stardust")
+        .await
+        .map_err(|e| {
+            error!("❌ Erreur suspension agence: {:?}", e);
+            e.to_string()
+        })?;
+
+    Ok(json!({
+        "success": true,
+        "message": "Abonnement suspendu"
+    }))
+}
+
+/// ✅ Annule/révoque définitivement un abonnement depuis l'agence.
+#[command]
+pub async fn annuler_abonnement_agence(
+    abonnement_id: String,
+    pool: tauri::State<'_, PgPool>,
+    djedje_pool: tauri::State<'_, DjedjePool>,
+) -> Result<Value, String> {
+    info!("⛔ Annulation agence demandée pour l'abonnement: {}", abonnement_id);
+
+    let id = Uuid::parse_str(&abonnement_id)
+        .map_err(|e| format!("abonnement_id invalide: {}", e))?;
+
+    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone());
+    service
+        .desactiver_abonnement(id, "ANNULE", "stardust")
+        .await
+        .map_err(|e| {
+            error!("❌ Erreur annulation agence: {:?}", e);
+            e.to_string()
+        })?;
+
+    Ok(json!({
+        "success": true,
+        "message": "Abonnement annulé"
+    }))
 }

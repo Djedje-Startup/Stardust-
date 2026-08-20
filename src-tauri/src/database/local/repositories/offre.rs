@@ -2,7 +2,6 @@
 use sqlx::{PgPool, Row};  
 use crate::models::offre::Offre;
 use anyhow::Result;
-use log::info;
 
 /// ✅ Récupère toutes les offres depuis PostgreSQL
 pub async fn get_all(pool: &PgPool) -> Result<Vec<Offre>> {

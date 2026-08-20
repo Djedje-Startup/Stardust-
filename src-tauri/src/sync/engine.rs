@@ -1306,7 +1306,7 @@
 
 // src/sync/engine.rs - VERSION CORRIGÉE COMPLÈTE (SOLUTION DÉFINITIVE)
 
-use sqlx::{SqlitePool, PgPool, Row, Executor, Postgres};
+use sqlx::{SqlitePool, PgPool, Row};
 use anyhow::Result;
 use log::{info, error, warn};
 use crate::database::local::repositories as LocalRepo;
@@ -2553,6 +2553,7 @@ impl SyncEngine {
         Ok(count)
     }
 
+    // ================================================================
     // ================================================================
     // UTILITAIRES
     // ================================================================
