@@ -572,29 +572,89 @@ pub async fn get_abonnement_stats(
 // dans une seule transaction), pour une propagation en temps réel sans
 // redémarrage côté Djedje (qui relit cette base toutes les ~3 minutes, plus
 // une reprise immédiate à la reconnexion).
+//
+// ⚠️ IMPORTANT : l'`abonnement_id` manipulé par la page Abonnements (et donc
+// reçu ici depuis le frontend) est l'ID de la copie LOCALE (SQLite) de
+// l'abonnement — PAS celui de la ligne `abonnements` côté base Djedje, qui a
+// son propre UUID généré indépendamment (voir `creer_abonnement_initial`).
+// Le seul identifiant stable et partagé entre les deux bases est
+// `licence_id` -> `licence_key`. `resolve_djedje_abonnement_id` fait cette
+// résolution avant tout appel à `AbonnementService`. Appeler ces commandes
+// avec l'abonnement_id local tel quel côté Djedje (comme le faisait
+// l'ancienne implémentation) échoue silencieusement ("Abonnement
+// introuvable") car cet ID n'existe pas dans cette base — c'est la cause
+// racine du bug "suspendre/réactiver ne modifie pas PostgreSQL (Djedje)".
 // ================================================================
 
+/// Résout l'abonnement_id côté base Djedje à partir de l'abonnement_id LOCAL
+/// (SQLite), en passant par licence_id -> licence_key (identifiant stable
+/// partagé entre les deux bases). `Ok(None)` si l'abonnement local n'existe
+/// pas, si sa licence n'a pas encore été synchronisée côté Djedje, ou si
+/// aucun abonnement distant ne correspond encore (ex: création en attente de
+/// la prochaine synchro).
+pub(crate) async fn resolve_djedje_abonnement_id(
+    sqlite_pool: &SqlitePool,
+    djedje_pool: &PgPool,
+    local_abonnement_id: &str,
+) -> Result<Option<Uuid>, String> {
+    let row = sqlx::query("SELECT licence_id FROM abonnements WHERE abonnement_id = ?")
+        .bind(local_abonnement_id)
+        .fetch_optional(sqlite_pool)
+        .await
+        .map_err(|e| format!("Erreur lecture abonnement local: {}", e))?;
+
+    let Some(row) = row else { return Ok(None) };
+    let licence_id: String = row.get("licence_id");
+
+    let licence_row = sqlx::query("SELECT licence_key FROM licences WHERE licence_id = ?")
+        .bind(&licence_id)
+        .fetch_optional(sqlite_pool)
+        .await
+        .map_err(|e| format!("Erreur lecture licence locale: {}", e))?;
+
+    let Some(licence_row) = licence_row else { return Ok(None) };
+    let licence_key: String = licence_row.get("licence_key");
+
+    Ok(crate::commands::licence::resolve_remote_abonnement_id(djedje_pool, &licence_key).await)
+}
+
+const ERREUR_NON_SYNCHRONISE: &str =
+    "Abonnement non encore synchronisé avec Djedje — réessayez dans quelques instants (après la prochaine synchronisation).";
+
 /// ✅ Réactive un abonnement après paiement reçu à l'agence.
+///
+/// ⚠️ Ne PAS appeler cette commande directement depuis un bouton "Réactiver"
+/// générique : la réactivation doit systématiquement passer par le module de
+/// caisse (`commands::caisse::enregistrer_entree_caisse`) pour garantir
+/// qu'aucun abonnement n'est réactivé sans qu'un paiement ait été enregistré.
+/// Cette commande reste exposée pour les cas déjà couverts par une preuve de
+/// paiement externe (ex: rattrapage manuel par un administrateur).
 #[command]
 pub async fn reactiver_abonnement_agence(
     abonnement_id: String,
+    sqlite_pool: tauri::State<'_, SqlitePool>,
     pool: tauri::State<'_, PgPool>,
     djedje_pool: tauri::State<'_, DjedjePool>,
     key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("🔄 Réactivation agence demandée pour l'abonnement: {}", abonnement_id);
 
-    let id = Uuid::parse_str(&abonnement_id)
-        .map_err(|e| format!("abonnement_id invalide: {}", e))?;
+    let djedje_id = resolve_djedje_abonnement_id(&sqlite_pool, &djedje_pool.inner().0, &abonnement_id)
+        .await?
+        .ok_or_else(|| ERREUR_NON_SYNCHRONISE.to_string())?;
 
     let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
-    service
-        .reactiver_abonnement(id, "stardust")
+    let (date_debut, date_prochain_paiement, date_fin) = service
+        .reactiver_abonnement(djedje_id, "stardust")
         .await
         .map_err(|e| {
             error!("❌ Erreur réactivation agence: {:?}", e);
             e.to_string()
         })?;
+
+    maj_abonnement_local_reactivation(&sqlite_pool, &abonnement_id, date_debut, date_prochain_paiement, date_fin).await?;
+    sync_service.trigger();
 
     Ok(json!({
         "success": true,
@@ -606,23 +666,35 @@ pub async fn reactiver_abonnement_agence(
 #[command]
 pub async fn suspendre_abonnement_agence(
     abonnement_id: String,
+    sqlite_pool: tauri::State<'_, SqlitePool>,
     pool: tauri::State<'_, PgPool>,
     djedje_pool: tauri::State<'_, DjedjePool>,
     key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("⏸️ Suspension agence demandée pour l'abonnement: {}", abonnement_id);
 
-    let id = Uuid::parse_str(&abonnement_id)
-        .map_err(|e| format!("abonnement_id invalide: {}", e))?;
+    let djedje_id = resolve_djedje_abonnement_id(&sqlite_pool, &djedje_pool.inner().0, &abonnement_id)
+        .await?
+        .ok_or_else(|| ERREUR_NON_SYNCHRONISE.to_string())?;
 
     let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
     service
-        .desactiver_abonnement(id, "SUSPENDU", "stardust")
+        .desactiver_abonnement(djedje_id, "SUSPENDU", "stardust")
         .await
         .map_err(|e| {
             error!("❌ Erreur suspension agence: {:?}", e);
             e.to_string()
         })?;
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE abonnements SET statut = 'SUSPENDU', updated_at = ?, synced = 0 WHERE abonnement_id = ?")
+        .bind(&now)
+        .bind(&abonnement_id)
+        .execute(sqlite_pool.inner())
+        .await
+        .map_err(|e| format!("Suspension distante réussie mais mise à jour locale échouée: {}", e))?;
+    sync_service.trigger();
 
     Ok(json!({
         "success": true,
@@ -634,27 +706,194 @@ pub async fn suspendre_abonnement_agence(
 #[command]
 pub async fn annuler_abonnement_agence(
     abonnement_id: String,
+    sqlite_pool: tauri::State<'_, SqlitePool>,
     pool: tauri::State<'_, PgPool>,
     djedje_pool: tauri::State<'_, DjedjePool>,
     key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
 ) -> Result<Value, String> {
     info!("⛔ Annulation agence demandée pour l'abonnement: {}", abonnement_id);
 
-    let id = Uuid::parse_str(&abonnement_id)
-        .map_err(|e| format!("abonnement_id invalide: {}", e))?;
+    let djedje_id = resolve_djedje_abonnement_id(&sqlite_pool, &djedje_pool.inner().0, &abonnement_id)
+        .await?
+        .ok_or_else(|| ERREUR_NON_SYNCHRONISE.to_string())?;
 
     let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
     service
-        .desactiver_abonnement(id, "ANNULE", "stardust")
+        .desactiver_abonnement(djedje_id, "ANNULE", "stardust")
         .await
         .map_err(|e| {
             error!("❌ Erreur annulation agence: {:?}", e);
             e.to_string()
         })?;
 
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE abonnements SET statut = 'ANNULE', date_annulation = ?, updated_at = ?, synced = 0 WHERE abonnement_id = ?")
+        .bind(&now)
+        .bind(&now)
+        .bind(&abonnement_id)
+        .execute(sqlite_pool.inner())
+        .await
+        .map_err(|e| format!("Annulation distante réussie mais mise à jour locale échouée: {}", e))?;
+    sync_service.trigger();
+
     Ok(json!({
         "success": true,
         "message": "Abonnement annulé"
+    }))
+}
+
+async fn maj_abonnement_local_reactivation(
+    sqlite_pool: &SqlitePool,
+    abonnement_id: &str,
+    date_debut: chrono::DateTime<Utc>,
+    date_prochain_paiement: Option<chrono::DateTime<Utc>>,
+    date_fin: Option<chrono::DateTime<Utc>>,
+) -> Result<(), String> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        UPDATE abonnements
+        SET statut = 'ACTIF',
+            date_debut = ?,
+            date_prochain_paiement = ?,
+            date_fin = ?,
+            date_annulation = NULL,
+            updated_at = ?,
+            synced = 0
+        WHERE abonnement_id = ?
+        "#
+    )
+    .bind(date_debut.to_rfc3339())
+    .bind(date_prochain_paiement.map(|d| d.to_rfc3339()))
+    .bind(date_fin.map(|d| d.to_rfc3339()))
+    .bind(&now)
+    .bind(abonnement_id)
+    .execute(sqlite_pool)
+    .await
+    .map_err(|e| format!("Réactivation distante réussie mais mise à jour locale échouée: {}", e))?;
+
+    Ok(())
+}
+
+/// ✅ Montée (ou changement) de gamme : fait passer un abonnement vers une
+/// offre différente du catalogue local (`offres`). Rejette explicitement
+/// tout changement qui ne serait pas une montée de gamme (STANDARD ->
+/// PREMIUM -> GOLDEN) — pour un changement libre, utiliser `update_abonnement`.
+#[derive(Debug, serde::Deserialize)]
+pub struct ChangerOffreAbonnementRequest {
+    pub abonnement_id: String,
+    pub nouvelle_offre_id: String,
+}
+
+#[command]
+pub async fn changer_offre_abonnement_agence(
+    request: ChangerOffreAbonnementRequest,
+    sqlite_pool: tauri::State<'_, SqlitePool>,
+    pool: tauri::State<'_, PgPool>,
+    djedje_pool: tauri::State<'_, DjedjePool>,
+    key_manager: tauri::State<'_, CryptoKeyManager>,
+    sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
+) -> Result<Value, String> {
+    info!(
+        "⬆️ Montée de gamme demandée pour l'abonnement {} -> offre {}",
+        request.abonnement_id, request.nouvelle_offre_id
+    );
+
+    let actuel = sqlx::query("SELECT plan FROM abonnements WHERE abonnement_id = ?")
+        .bind(&request.abonnement_id)
+        .fetch_optional(sqlite_pool.inner())
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Abonnement introuvable".to_string())?;
+    let plan_actuel: String = actuel.get("plan");
+
+    let offre = sqlx::query(
+        "SELECT nom, duree, prix, prix_original FROM offres WHERE offre_id = ? AND statut = 'ACTIF'"
+    )
+    .bind(&request.nouvelle_offre_id)
+    .fetch_optional(sqlite_pool.inner())
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "Offre introuvable ou inactive".to_string())?;
+
+    let nom_offre: String = offre.get("nom");
+    let duree_offre: String = offre.get("duree");
+    let prix: i32 = offre.get("prix");
+    let prix_original: Option<i32> = offre.get("prix_original");
+
+    fn rang_plan(plan: &str) -> i32 {
+        match crate::models::plan_codes::normalize_plan(plan) {
+            Some(p) if p == crate::models::plan_codes::STANDARD => 0,
+            Some(p) if p == crate::models::plan_codes::PREMIUM => 1,
+            Some(p) if p == crate::models::plan_codes::GOLDEN => 2,
+            _ => -1,
+        }
+    }
+
+    if rang_plan(&nom_offre) <= rang_plan(&plan_actuel) {
+        return Ok(json!({
+            "success": false,
+            "error": format!(
+                "'{}' n'est pas une montée de gamme par rapport au plan actuel ('{}').",
+                nom_offre, plan_actuel
+            )
+        }));
+    }
+
+    let plan_c = crate::models::plan_codes::normalize_plan(&nom_offre)
+        .ok_or_else(|| format!("Plan '{}' non reconnu par le contrat Djedje", nom_offre))?;
+    let duree_c = crate::models::plan_codes::normalize_duree(&duree_offre)
+        .ok_or_else(|| format!("Durée '{}' non reconnue par le contrat Djedje", duree_offre))?;
+
+    let montant_original = prix_original.unwrap_or(prix);
+    let montant_final = prix;
+    let montant_remise = (montant_original - montant_final).max(0);
+
+    let djedje_id = resolve_djedje_abonnement_id(&sqlite_pool, &djedje_pool.inner().0, &request.abonnement_id)
+        .await?
+        .ok_or_else(|| ERREUR_NON_SYNCHRONISE.to_string())?;
+
+    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
+    let (date_debut, date_prochain_paiement, date_fin) = service
+        .changer_offre_abonnement(djedje_id, plan_c, duree_c, montant_original, montant_remise, montant_final, "stardust")
+        .await
+        .map_err(|e| {
+            error!("❌ Erreur montée de gamme: {:?}", e);
+            e.to_string()
+        })?;
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        UPDATE abonnements
+        SET plan = ?, offre_id = ?, duree = ?,
+            montant_original = ?, montant_remise = ?, montant_final = ?,
+            date_debut = ?, date_prochain_paiement = ?, date_fin = ?,
+            updated_at = ?, synced = 0
+        WHERE abonnement_id = ?
+        "#
+    )
+    .bind(&nom_offre)
+    .bind(&request.nouvelle_offre_id)
+    .bind(&duree_offre)
+    .bind(montant_original)
+    .bind(montant_remise)
+    .bind(montant_final)
+    .bind(date_debut.to_rfc3339())
+    .bind(date_prochain_paiement.map(|d| d.to_rfc3339()))
+    .bind(date_fin.map(|d| d.to_rfc3339()))
+    .bind(&now)
+    .bind(&request.abonnement_id)
+    .execute(sqlite_pool.inner())
+    .await
+    .map_err(|e| format!("Montée de gamme distante réussie mais mise à jour locale échouée: {}", e))?;
+
+    sync_service.trigger();
+
+    Ok(json!({
+        "success": true,
+        "message": format!("Abonnement passé à l'offre {}", nom_offre)
     }))
 }
 

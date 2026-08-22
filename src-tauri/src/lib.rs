@@ -66,8 +66,14 @@ pub fn run() {
             commands::abonnement::reactiver_abonnement_agence,
             commands::abonnement::suspendre_abonnement_agence,
             commands::abonnement::annuler_abonnement_agence,
+            commands::abonnement::changer_offre_abonnement_agence,
             commands::abonnement::rattraper_abonnements_manquants,
-            
+
+            // ---- CAISSE ----
+            commands::caisse::enregistrer_entree_caisse,
+            commands::caisse::enregistrer_sortie_caisse,
+            commands::caisse::get_mouvements_caisse,
+
             // ---- OFFRES ----
             commands::offre::get_all_offres,
             commands::offre::get_offre_by_id,

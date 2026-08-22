@@ -1,14 +1,15 @@
 import { useState, useEffect, useRef } from 'react';
-import { 
+import {
   FiKey, FiCreditCard, FiSettings, FiLogOut, FiBell, FiSearch,
   FiMenu, FiUser, FiChevronLeft, FiChevronRight, FiUsers, FiTag,
-  FiHome
+  FiHome, FiDollarSign
 } from 'react-icons/fi';
 import KeysPage          from '../components/CleActvation';
 import SubscriptionsPage from '../components/Abonnement';
 import OffresPage        from '../components/Offres';
 import EtablissementsPage from '../components/Etablissements';
-import Dashboard         from '../components/Dashboard'; 
+import CaissePage        from '../components/Caisse';
+import Dashboard         from '../components/Dashboard';
 import Toast             from '../components/Toast';
 
 interface NavItem {
@@ -68,6 +69,7 @@ export default function Accueil({ onLogout }: AccueilProps) {
     { id: 'keys', icon: FiKey, label: "Clés d'activation", badge: '5' },
     { id: 'subscriptions', icon: FiCreditCard, label: 'Abonnements', badge: '1', badgeColor: 'amber' },
     { id: 'offres', icon: FiTag, label: 'Offres', badge: '8', badgeColor: 'green' },
+    { id: 'caisse', icon: FiDollarSign, label: 'Caisse' },
   ];
 
   const pageTitles: Record<string, string> = {
@@ -76,6 +78,7 @@ export default function Accueil({ onLogout }: AccueilProps) {
     keys: "Clés d'activation",
     subscriptions: 'Abonnements',
     offres: 'Gestion des Offres',
+    caisse: 'Caisse',
     settings: 'Paramètres',
   };
 
@@ -104,6 +107,8 @@ export default function Accueil({ onLogout }: AccueilProps) {
         return <SubscriptionsPage onNotify={showNotification} />;
       case 'offres':
         return <OffresPage onNotify={showNotification} />;
+      case 'caisse':
+        return <CaissePage onNotify={showNotification} />;
       case 'settings':
         return <div className="text-[#e6edf3]">Paramètres</div>;
       default:

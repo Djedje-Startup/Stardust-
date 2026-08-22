@@ -83,6 +83,25 @@ interface AbonnementsProps {
   onNotify: (message: string, type: 'green' | 'red' | 'amber' | 'blue') => void;
 }
 
+interface Offre {
+  offre_id: string;
+  nom: string;
+  statut: 'ACTIF' | 'INACTIF';
+  duree: 'MENSUEL' | 'TRIMESTRIEL' | 'SEMESTRIEL' | 'ANNUEL' | 'A_VIE';
+  prix: number;
+}
+
+// ✅ Ordre des plans (STANDARD < PREMIUM < GOLDEN côté contrat Djedje) —
+// sert uniquement à proposer les offres "supérieures" dans le modal de
+// montée de gamme ; la validation définitive est faite côté backend.
+function rangPlan(nom: string): number {
+  const n = nom.trim().toLowerCase();
+  if (n === 'standard' || n === 'basic' || n === 'basique') return 0;
+  if (n === 'premium') return 1;
+  if (n === 'golden' || n === 'gold' || n === 'enterprise') return 2;
+  return -1;
+}
+
 // ================================================================
 // HELPERS
 // ================================================================
@@ -231,7 +250,7 @@ function StatCard({ label, value, unit = '', color, icon: Icon, trend }: StatCar
   );
 }
 
-function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement; onAction: (action: string, id: string) => void }) {
+function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement; onAction: (action: string, id: string) => void; }) {
   return (
     <div className="bg-[#0d1117] border border-[#21262d] flex flex-col transition-all duration-300 hover:-translate-y-0.5 hover:border-[#30363d] hover:shadow-[0_8px_20px_rgba(0,0,0,0.2)] animate-[cardAppear_0.3s_ease_forwards] opacity-0">
       <div className="p-4 border-b border-[#21262d] flex items-start justify-between">
@@ -325,7 +344,7 @@ function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement
           
           {subscription.statut === 'ACTIF' && (
             <>
-              <button 
+              <button
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#f85149] hover:border-[#f85149] hover:text-white"
                 onClick={() => onAction('suspend', subscription.abonnement_id)}
                 title="Suspendre l'abonnement"
@@ -333,7 +352,7 @@ function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement
                 <FiPauseCircle size={14} />
                 <span>Suspendre</span>
               </button>
-              <button 
+              <button
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#f85149] hover:border-[#f85149] hover:text-white"
                 onClick={() => onAction('cancel', subscription.abonnement_id)}
                 title="Annuler l'abonnement"
@@ -343,15 +362,26 @@ function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement
               </button>
             </>
           )}
-          
-          {subscription.statut === 'SUSPENDU' && (
-            <button 
+
+          {(subscription.statut === 'ACTIF' || subscription.statut === 'SUSPENDU') && (
+            <button
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#388bfd] hover:border-[#388bfd] hover:text-white"
+              onClick={() => onAction('upgrade', subscription.abonnement_id)}
+              title="Monter de gamme"
+            >
+              <FiTrendingUp size={14} />
+              <span>Monter de gamme</span>
+            </button>
+          )}
+
+          {(subscription.statut === 'SUSPENDU' || subscription.statut === 'EXPIRE') && (
+            <button
               className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#39d353] hover:border-[#39d353] hover:text-black"
               onClick={() => onAction('reactivate', subscription.abonnement_id)}
-              title="Réactiver l'abonnement"
+              title="Enregistrer le paiement et réactiver l'abonnement"
             >
               <FiPlayCircle size={14} />
-              <span>Réactiver</span>
+              <span>Encaisser &amp; réactiver</span>
             </button>
           )}
           
@@ -388,6 +418,206 @@ function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement
 }
 
 // ================================================================
+// MODAL — ENCAISSEMENT (réactivation gatée par un paiement enregistré)
+// ================================================================
+
+function PaiementModal({ subscription, onClose, onSuccess, onNotify }: {
+  subscription: Abonnement;
+  onClose: () => void;
+  onSuccess: () => void;
+  onNotify: (message: string, type: 'green' | 'red' | 'amber' | 'blue') => void;
+}) {
+  const [montant, setMontant] = useState<number>(subscription.montant_final || 0);
+  const [moyenPaiement, setMoyenPaiement] = useState('ESPECES');
+  const [description, setDescription] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async () => {
+    if (montant <= 0) {
+      onNotify('Montant invalide', 'red');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const result = await invoke<{ success: boolean; message?: string; error?: string }>('enregistrer_entree_caisse', {
+        request: {
+          montant,
+          moyen_paiement: moyenPaiement,
+          id_etablissement: subscription.id_etablissement,
+          abonnement_id: subscription.abonnement_id,
+          description: description || null,
+        }
+      });
+      if (result.success) {
+        onNotify(result.message || 'Paiement enregistré et abonnement réactivé', 'green');
+        onSuccess();
+        onClose();
+      } else {
+        onNotify(result.error || "Échec de l'enregistrement du paiement", 'red');
+      }
+    } catch (error) {
+      onNotify(`Erreur: ${error}`, 'red');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={onClose}>
+      <div className="bg-[#0d1117] border border-[#21262d] w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
+        <h3 className="text-base font-semibold mb-1 text-[#e6edf3]">Encaisser un paiement</h3>
+        <p className="text-[13px] text-[#8b949e] mb-4">
+          {subscription.nom_etablissement} — la réactivation n'aura lieu qu'une fois ce paiement enregistré.
+        </p>
+
+        <label className="block text-[11px] uppercase tracking-[0.8px] text-[#484f58] mb-1">Montant (XOF)</label>
+        <input
+          type="number"
+          value={montant}
+          onChange={e => setMontant(parseInt(e.target.value) || 0)}
+          className="w-full h-10 px-3 mb-3 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] focus:border-[#388bfd] focus:outline-none"
+        />
+
+        <label className="block text-[11px] uppercase tracking-[0.8px] text-[#484f58] mb-1">Moyen de paiement</label>
+        <select
+          value={moyenPaiement}
+          onChange={e => setMoyenPaiement(e.target.value)}
+          className="w-full h-10 px-3 mb-3 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] focus:border-[#388bfd] focus:outline-none"
+        >
+          <option value="ESPECES">Espèces</option>
+          <option value="MTN_MONEY">MTN Money</option>
+          <option value="AIRTELL_MONEY">Airtel Money</option>
+          <option value="ORANGE_MONEY">Orange Money</option>
+          <option value="CARTE">Carte</option>
+          <option value="WAVE">Wave</option>
+        </select>
+
+        <label className="block text-[11px] uppercase tracking-[0.8px] text-[#484f58] mb-1">Note (optionnel)</label>
+        <input
+          type="text"
+          value={description}
+          onChange={e => setDescription(e.target.value)}
+          className="w-full h-10 px-3 mb-5 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] focus:border-[#388bfd] focus:outline-none"
+        />
+
+        <div className="flex justify-end gap-2">
+          <button className="px-4 py-2 text-[13px] border border-[#21262d] text-[#8b949e] hover:text-[#e6edf3]" onClick={onClose} disabled={submitting}>
+            Annuler
+          </button>
+          <button
+            className="px-4 py-2 text-[13px] bg-[#39d353] text-black font-medium disabled:opacity-50"
+            onClick={handleSubmit}
+            disabled={submitting}
+          >
+            {submitting ? 'Enregistrement...' : 'Encaisser et réactiver'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ================================================================
+// MODAL — MONTÉE DE GAMME
+// ================================================================
+
+function UpgradeModal({ subscription, onClose, onSuccess, onNotify }: {
+  subscription: Abonnement;
+  onClose: () => void;
+  onSuccess: () => void;
+  onNotify: (message: string, type: 'green' | 'red' | 'amber' | 'blue') => void;
+}) {
+  const [offres, setOffres] = useState<Offre[]>([]);
+  const [selected, setSelected] = useState<string>('');
+  const [loadingOffres, setLoadingOffres] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const result = await invoke<{ success: boolean; data: Offre[] }>('get_all_offres', { actifSeulement: true });
+        if (result.success) {
+          const superieures = result.data.filter(o => rangPlan(o.nom) > rangPlan(subscription.plan));
+          setOffres(superieures);
+          if (superieures.length > 0) setSelected(superieures[0].offre_id);
+        }
+      } catch (error) {
+        onNotify(`Erreur chargement des offres: ${error}`, 'red');
+      } finally {
+        setLoadingOffres(false);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSubmit = async () => {
+    if (!selected) return;
+    setSubmitting(true);
+    try {
+      const result = await invoke<{ success: boolean; message?: string; error?: string }>('changer_offre_abonnement_agence', {
+        request: {
+          abonnement_id: subscription.abonnement_id,
+          nouvelle_offre_id: selected,
+        }
+      });
+      if (result.success) {
+        onNotify(result.message || 'Abonnement mis à niveau', 'green');
+        onSuccess();
+        onClose();
+      } else {
+        onNotify(result.error || 'Échec de la montée de gamme', 'red');
+      }
+    } catch (error) {
+      onNotify(`Erreur: ${error}`, 'red');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={onClose}>
+      <div className="bg-[#0d1117] border border-[#21262d] w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
+        <h3 className="text-base font-semibold mb-1 text-[#e6edf3]">Monter de gamme</h3>
+        <p className="text-[13px] text-[#8b949e] mb-4">
+          {subscription.nom_etablissement} — plan actuel : <strong className="text-[#e6edf3]">{subscription.plan}</strong>
+        </p>
+
+        {loadingOffres ? (
+          <p className="text-[13px] text-[#8b949e] mb-4">Chargement des offres...</p>
+        ) : offres.length === 0 ? (
+          <p className="text-[13px] text-[#8b949e] mb-4">Aucune offre supérieure disponible.</p>
+        ) : (
+          <select
+            value={selected}
+            onChange={e => setSelected(e.target.value)}
+            className="w-full h-10 px-3 mb-5 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] focus:border-[#388bfd] focus:outline-none"
+          >
+            {offres.map(o => (
+              <option key={o.offre_id} value={o.offre_id}>
+                {o.nom} — {formatMontant(o.prix)} / {getDureeLabel(o.duree)}
+              </option>
+            ))}
+          </select>
+        )}
+
+        <div className="flex justify-end gap-2">
+          <button className="px-4 py-2 text-[13px] border border-[#21262d] text-[#8b949e] hover:text-[#e6edf3]" onClick={onClose} disabled={submitting}>
+            Annuler
+          </button>
+          <button
+            className="px-4 py-2 text-[13px] bg-[#388bfd] text-white font-medium disabled:opacity-50"
+            onClick={handleSubmit}
+            disabled={submitting || offres.length === 0}
+          >
+            {submitting ? 'Mise à niveau...' : 'Confirmer la montée de gamme'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ================================================================
 // COMPOSANT PRINCIPAL
 // ================================================================
 
@@ -398,6 +628,11 @@ export default function Abonnements({ onNotify }: AbonnementsProps) {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [filterPlan, setFilterPlan] = useState<string>('all');
+
+  // ✅ Abonnement ciblé par le modal de paiement (réactivation) ou de montée
+  // de gamme actuellement ouvert (null = aucun modal ouvert).
+  const [paiementCible, setPaiementCible] = useState<Abonnement | null>(null);
+  const [upgradeCible, setUpgradeCible] = useState<Abonnement | null>(null);
 
   // ✅ Chargement des données depuis Tauri
   const loadData = async () => {
@@ -450,31 +685,38 @@ export default function Abonnements({ onNotify }: AbonnementsProps) {
   });
 
   // ✅ Actions via Tauri
+  //
+  // ⚠️ 'suspend'/'cancel' appellent désormais les commandes "_agence", qui
+  // écrivent DIRECTEMENT dans PostgreSQL (base partagée avec Djedje) — c'est
+  // ce qui manquait avant (l'ancien code n'appelait que `update_abonnement`,
+  // qui ne touchait que le cache SQLite local).
+  //
+  // ⚠️ 'reactivate' n'appelle PLUS jamais la réactivation directement : elle
+  // ouvre le modal du module de caisse, qui n'autorise la réactivation
+  // qu'après enregistrement d'un paiement (anti-fraude — voir
+  // `enregistrer_entree_caisse` côté backend).
   const handleAction = async (action: string, abonnement_id: string) => {
+    const sub = subscriptions.find(s => s.abonnement_id === abonnement_id) || null;
     try {
       switch (action) {
         case 'cancel': {
-          await invoke('annuler_abonnement', { abonnementId: abonnement_id });
+          await invoke('annuler_abonnement_agence', { abonnementId: abonnement_id });
           onNotify('Abonnement annulé avec succès', 'red');
           loadData();
           break;
         }
         case 'suspend': {
-          await invoke('update_abonnement', { 
-            abonnementId: abonnement_id,
-            request: { statut: 'SUSPENDU' }
-          });
+          await invoke('suspendre_abonnement_agence', { abonnementId: abonnement_id });
           onNotify('Abonnement suspendu', 'amber');
           loadData();
           break;
         }
         case 'reactivate': {
-          await invoke('update_abonnement', { 
-            abonnementId: abonnement_id,
-            request: { statut: 'ACTIF' }
-          });
-          onNotify('Abonnement réactivé', 'green');
-          loadData();
+          setPaiementCible(sub);
+          break;
+        }
+        case 'upgrade': {
+          setUpgradeCible(sub);
           break;
         }
         case 'view': {
@@ -684,6 +926,24 @@ export default function Abonnements({ onNotify }: AbonnementsProps) {
           <button className="px-3 py-1.5 bg-transparent border border-[#21262d] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:bg-[#1c2330] hover:border-[#30363d] hover:text-[#e6edf3]">Suivant</button>
         </div>
       </div>
+
+      {paiementCible && (
+        <PaiementModal
+          subscription={paiementCible}
+          onClose={() => setPaiementCible(null)}
+          onSuccess={loadData}
+          onNotify={onNotify}
+        />
+      )}
+
+      {upgradeCible && (
+        <UpgradeModal
+          subscription={upgradeCible}
+          onClose={() => setUpgradeCible(null)}
+          onSuccess={loadData}
+          onNotify={onNotify}
+        />
+      )}
 
       <style>{`
         @keyframes pageEnter {

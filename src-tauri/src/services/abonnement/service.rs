@@ -825,7 +825,7 @@ impl AbonnementService {
         &self,
         abonnement_id: Uuid,
         source: &str,
-    ) -> Result<()> {
+    ) -> Result<(DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
         let mut tx = self.djedje_pool.begin().await?;
 
         let row = sqlx::query(
@@ -896,6 +896,171 @@ impl AbonnementService {
 
         tx.commit().await?;
         info!("✅ Abonnement réactivé (agence): {}", abonnement_id);
+        Ok((date_debut, date_prochain_paiement, date_fin))
+    }
+
+    // ================================================================
+    // 7bis. MONTÉE DE GAMME (changement d'offre) — TRANSACTIONNEL
+    // ================================================================
+
+    /// Change le plan/durée/tarif d'un abonnement — typiquement pour faire
+    /// monter un établissement vers une offre supérieure (STANDARD ->
+    /// PREMIUM -> GOLDEN). La validation "c'est bien une montée de gamme"
+    /// est faite par l'appelant (commands::abonnement) qui connaît le
+    /// catalogue d'offres local ; ce service se contente d'appliquer le
+    /// changement de façon atomique côté Djedje.
+    ///
+    /// Si `nouvelle_duree` diffère de la durée actuelle, les dates
+    /// (date_debut/date_prochain_paiement/date_fin) sont recalculées depuis
+    /// maintenant ; sinon elles sont conservées telles quelles.
+    pub async fn changer_offre_abonnement(
+        &self,
+        abonnement_id: Uuid,
+        nouveau_plan: &str,
+        nouvelle_duree: &str,
+        montant_original: i32,
+        montant_remise: i32,
+        montant_final: i32,
+        source: &str,
+    ) -> Result<(DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+        let mut tx = self.djedje_pool.begin().await?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT licence_id, id_etablissement, duree, plan,
+                   date_debut, date_prochain_paiement, date_fin
+            FROM abonnements
+            WHERE abonnement_id = $1
+            FOR UPDATE
+            "#
+        )
+        .bind(abonnement_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Abonnement introuvable: {}", abonnement_id))?;
+
+        let licence_id: Uuid = row.get("licence_id");
+        let id_etablissement: Uuid = row.get("id_etablissement");
+        let ancienne_duree: String = row.get("duree");
+        let ancien_plan: String = row.get("plan");
+
+        let now = Utc::now();
+        let (date_debut, date_prochain_paiement, date_fin) = if ancienne_duree != nouvelle_duree {
+            Self::calculer_dates_abonnement(nouvelle_duree, now)?
+        } else {
+            (
+                row.get("date_debut"),
+                row.get("date_prochain_paiement"),
+                row.get("date_fin"),
+            )
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE abonnements
+            SET plan = $1,
+                duree = $2,
+                montant_original = $3,
+                montant_remise = $4,
+                montant_final = $5,
+                date_debut = $6,
+                date_prochain_paiement = $7,
+                date_fin = $8,
+                updated_at = NOW()
+            WHERE abonnement_id = $9
+            "#
+        )
+        .bind(nouveau_plan)
+        .bind(nouvelle_duree)
+        .bind(montant_original)
+        .bind(montant_remise)
+        .bind(montant_final)
+        .bind(date_debut)
+        .bind(date_prochain_paiement)
+        .bind(date_fin)
+        .bind(abonnement_id)
+        .execute(&mut *tx)
+        .await?;
+
+        // ⚠️ 'CHANGEMENT_OFFRE' n'existe pas forcément dans la CHECK
+        // constraint de `evenements_licence.type_event` côté Djedje (schéma
+        // externe, non versionné ici) — on réutilise 'RENOUVELLEMENT', déjà
+        // dans le contrat, en précisant la nature réelle du changement dans
+        // le message/details.
+        sqlx::query(
+            r#"
+            INSERT INTO evenements_licence (
+                id_etablissement, licence_id, abonnement_id, type_event, message, details, source
+            ) VALUES ($1, $2, $3, 'RENOUVELLEMENT', $4, $5, $6)
+            "#
+        )
+        .bind(id_etablissement)
+        .bind(licence_id)
+        .bind(abonnement_id)
+        .bind(format!(
+            "Montée de gamme: {} ({}) -> {} ({})",
+            ancien_plan, ancienne_duree, nouveau_plan, nouvelle_duree
+        ))
+        .bind(json!({
+            "type": "CHANGEMENT_OFFRE",
+            "ancien_plan": ancien_plan,
+            "nouveau_plan": nouveau_plan,
+            "ancienne_duree": ancienne_duree,
+            "nouvelle_duree": nouvelle_duree,
+            "montant_original": montant_original,
+            "montant_remise": montant_remise,
+            "montant_final": montant_final,
+        }))
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        info!(
+            "✅ Offre changée pour l'abonnement {}: {} -> {}",
+            abonnement_id, ancien_plan, nouveau_plan
+        );
+        Ok((date_debut, date_prochain_paiement, date_fin))
+    }
+
+    /// Journalise un paiement encaissé physiquement à l'agence (module de
+    /// caisse) contre un abonnement donné, dans `evenements_licence` côté
+    /// Djedje — purement informatif, n'échoue jamais la réactivation qui
+    /// l'accompagne (voir commands::caisse::enregistrer_entree_caisse).
+    pub async fn enregistrer_evenement_paiement(
+        &self,
+        abonnement_id: Uuid,
+        montant: i32,
+        reference: &str,
+        source: &str,
+    ) -> Result<()> {
+        let row = sqlx::query(
+            "SELECT licence_id, id_etablissement FROM abonnements WHERE abonnement_id = $1"
+        )
+        .bind(abonnement_id)
+        .fetch_optional(&self.djedje_pool)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Abonnement introuvable: {}", abonnement_id))?;
+
+        let licence_id: Uuid = row.get("licence_id");
+        let id_etablissement: Uuid = row.get("id_etablissement");
+
+        sqlx::query(
+            r#"
+            INSERT INTO evenements_licence (
+                id_etablissement, licence_id, abonnement_id, type_event, message, details, source
+            ) VALUES ($1, $2, $3, 'PAIEMENT_REUSSI', $4, $5, $6)
+            "#
+        )
+        .bind(id_etablissement)
+        .bind(licence_id)
+        .bind(abonnement_id)
+        .bind(format!("Paiement encaissé à l'agence: {} XOF", montant))
+        .bind(json!({ "montant": montant, "reference_interne": reference }))
+        .bind(source)
+        .execute(&self.djedje_pool)
+        .await?;
+
         Ok(())
     }
 

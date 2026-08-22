@@ -19,7 +19,7 @@ use crate::crypto::{CryptoKeyManager, SmartEncryption};
 /// Résout l'`abonnement_id` distant (base PostgreSQL partagée avec Djedje) à
 /// partir d'une `licence_key` locale. `None` si la licence/l'abonnement n'ont
 /// pas encore été synchronisés côté remote (ex: licence créée hors-ligne).
-async fn resolve_remote_abonnement_id(pg_pool: &PgPool, licence_key: &str) -> Option<Uuid> {
+pub(crate) async fn resolve_remote_abonnement_id(pg_pool: &PgPool, licence_key: &str) -> Option<Uuid> {
     sqlx::query_scalar::<_, Uuid>(
         r#"
         SELECT a.abonnement_id
@@ -820,6 +820,9 @@ pub async fn reactivate_licence(
         if let Err(e) = remote_service.reactiver_abonnement(abonnement_id, "stardust").await {
             error!("❌ Propagation distante (réactivation) échouée pour {}: {:?}", licence.key_text, e);
         }
+        // ✅ Le tuple (dates recalculées) n'est pas nécessaire ici : la ligne
+        // locale a déjà été mise à jour ci-dessus au statut ACTIF sans
+        // recalcul de dates (comportement historique de cette commande).
     } else {
         warn!("⚠️ Aucun abonnement distant trouvé pour {} — pas de propagation temps réel", licence.key_text);
     }
