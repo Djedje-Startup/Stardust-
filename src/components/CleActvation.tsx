@@ -609,7 +609,16 @@ export default function CleActivation({ onNotify }: CleActivationProps) {
       });
       
       console.log('✅ Licence créée:', result);
-      
+
+      // ⚠️ Le backend peut répondre avec un invoke() résolu (pas d'exception)
+      // tout en signalant un échec via `success: false` (ex: plan/offre
+      // introuvable) — ne jamais l'ignorer, sous peine d'afficher "succès"
+      // alors que rien n'a été créé.
+      if (result.success === false) {
+        showToast(`❌ ${result.error || 'Échec de la création de la licence'}`, 'red');
+        return;
+      }
+
       // ✅ RÉCUPÉRER LA DATE CALCULÉE PAR LE BACKEND
       if (result.expires_at) {
         setCalculatedExpiry(result.expires_at);

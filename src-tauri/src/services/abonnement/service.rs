@@ -1,7 +1,7 @@
 // src/services/abonnement/service.rs
 use sqlx::{PgPool, Row};
 use chrono::{Utc, DateTime};
-use log::{info, warn};
+use log::{info, warn, error};
 use anyhow::Result;
 use uuid::Uuid;
 use serde_json::json;
@@ -13,6 +13,16 @@ struct LicenceExpiration {
     pub date_expiration: DateTime<Utc>,
     pub licence_key: String,
     pub grace_period_jours: Option<i32>,
+}
+
+/// Statistiques renvoyées par `rattraper_abonnements_manquants`.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct RattrapageStats {
+    pub examinees: u32,
+    pub creees: u32,
+    pub deja_existantes: u32,
+    pub ignorees: u32,
+    pub erreurs: u32,
 }
 
 /// ⚠️ Deux bases PostgreSQL distinctes cohabitent ici :
@@ -27,11 +37,12 @@ struct LicenceExpiration {
 pub struct AbonnementService {
     pool: PgPool,
     djedje_pool: PgPool,
+    key_manager: crate::crypto::CryptoKeyManager,
 }
 
 impl AbonnementService {
-    pub fn new(pool: PgPool, djedje_pool: PgPool) -> Self {
-        Self { pool, djedje_pool }
+    pub fn new(pool: PgPool, djedje_pool: PgPool, key_manager: crate::crypto::CryptoKeyManager) -> Self {
+        Self { pool, djedje_pool, key_manager }
     }
 
     // ================================================================
@@ -447,6 +458,363 @@ impl AbonnementService {
             other => return Err(anyhow::anyhow!("Durée inconnue: {}", other)),
         };
         Ok((depuis, fin, fin))
+    }
+
+    /// ================================================================
+    /// CRÉATION INITIALE — à la génération d'une nouvelle clé de licence
+    /// ================================================================
+    ///
+    /// Djedje est volontairement codé pour ne JAMAIS fabriquer de données
+    /// d'abonnement par défaut de son côté — PostgreSQL (donc Stardust) est
+    /// la seule autorité sur l'abonnement. Sans cet appel, un établissement
+    /// dont la licence vient d'être générée par l'agence se retrouve avec
+    /// une ligne `abonnements` manquante côté Djedje, et le logiciel le
+    /// considère comme "sans abonnement actif" — silencieusement.
+    ///
+    /// ⚠️ NE MODIFIE PAS l'écriture existante d'activation_keys/licences
+    /// (locale, gérée par LicenceService) : la ligne `licences` insérée ici
+    /// est une opération SÉPARÉE et ADDITIVE, avec `ON CONFLICT DO NOTHING`
+    /// — elle sert uniquement à satisfaire la contrainte FK
+    /// `abonnements.licence_id -> licences.licence_id` côté Djedje si la
+    /// licence n'y existe pas encore (ex: l'établissement n'a pas encore
+    /// activé son appareil dans Djedje au moment où l'agence génère la clé).
+    /// Si Djedje l'a déjà créée via son propre flux d'activation, ce
+    /// INSERT ne fait rien (aucun écrasement).
+    ///
+    /// Même garantie pour `Etablissement` (autre FK de `abonnements`) : si
+    /// l'établissement n'a pas encore été synchronisé côté Djedje au moment
+    /// de la génération de la licence, on l'upsert ici (chiffré + blind
+    /// index, `ON CONFLICT DO NOTHING`) plutôt que de laisser échouer toute
+    /// la transaction sur une contrainte FK.
+    pub async fn creer_abonnement_initial(
+        &self,
+        etablissement: &crate::models::etablissement::Etablissement,
+        licence_id: Uuid,
+        licence_key: &str,
+        plan: &str,               // canonique : STANDARD | PREMIUM | GOLDEN
+        duree: &str,              // canonique : MONTHLY | QUARTERLY | SEMESTER | YEARLY | LIFETIME
+        duree_licence_fr: &str,   // MENSUEL | TRIMESTRIEL | SEMESTRIEL | ANNUEL | A_VIE (contrat licences)
+        montant_original: i32,
+        montant_remise: i32,
+        montant_final: i32,
+        date_expiration_licence: DateTime<Utc>,
+        source: &str,
+    ) -> Result<(Uuid, bool)> {
+        let id_etablissement = Uuid::parse_str(&etablissement.id_etablissement)
+            .map_err(|e| anyhow::anyhow!("id_etablissement invalide: {}", e))?;
+
+        let mut tx = self.djedje_pool.begin().await?;
+
+        // ✅ Idempotence : si un abonnement ACTIF existe déjà pour cette
+        // licence (ex: appel en double, ou script de rattrapage relancé),
+        // ne rien recréer. Le `bool` du retour indique si une NOUVELLE
+        // ligne a été créée (utilisé par le script de rattrapage pour
+        // compter précisément).
+        if let Some(existing) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT abonnement_id FROM abonnements WHERE licence_id = $1 AND statut = 'ACTIF' LIMIT 1"
+        )
+        .bind(licence_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            info!("ℹ️ Abonnement déjà existant pour la licence {}, rien à créer", licence_id);
+            tx.commit().await?;
+            return Ok((existing, false));
+        }
+
+        // ✅ Garantit que l'établissement référencé par la FK existe côté
+        // Djedje, SANS écraser une ligne déjà enrichie par Djedje (DO NOTHING).
+        // ⚠️ Le schéma Djedje pour Etablissement a son PROPRE système de blind
+        // index, plus étendu que celui ajouté côté Stardust (nom_bidx et
+        // numero_fiscal_bidx/telephone_principal_bidx sont NOT NULL, nom_bidx
+        // et email_bidx sont UNIQUE) — tous doivent être fournis ici.
+        let key = self.key_manager.get_current_key();
+        let encrypted_etab = etablissement.encrypt(&key.key)?;
+        let bidx = |v: &str| crate::crypto::compute_blind_index(v, &key.key);
+        let bidx_opt = |v: &Option<String>| v.as_ref().map(|s| bidx(s));
+
+        let nom_bidx = bidx(&etablissement.nom);
+        let sigle_bidx = bidx_opt(&etablissement.sigle);
+        let numero_agrement_bidx = bidx(&etablissement.numero_agrement);
+        let numero_fiscal_bidx = bidx(&etablissement.numero_fiscal);
+        let telephone_principal_bidx = bidx(&etablissement.telephone_principal);
+        let email_bidx = bidx_opt(&etablissement.email);
+        let site_web_bidx = bidx_opt(&etablissement.site_web);
+
+        sqlx::query(
+            r#"
+            INSERT INTO Etablissement (
+                id_etablissement, nom, nom_bidx, sigle, sigle_bidx,
+                numero_agrement, numero_agrement_bidx, numero_fiscal, numero_fiscal_bidx,
+                registre_commerciale, type_etablissement, statut_juridique,
+                pays, region, ville, commune, quartier, adresse, code_postal,
+                telephone_principal, telephone_principal_bidx, telephone_secondaire,
+                email, email_bidx, site_web, site_web_bidx,
+                annee_scolaire_debut, annee_scolaire_fin, statut,
+                date_creation, synced
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, 1
+            )
+            ON CONFLICT (id_etablissement) DO NOTHING
+            "#
+        )
+        .bind(id_etablissement)
+        .bind(&encrypted_etab.nom)
+        .bind(&nom_bidx)
+        .bind(&encrypted_etab.sigle)
+        .bind(&sigle_bidx)
+        .bind(&encrypted_etab.numero_agrement)
+        .bind(&numero_agrement_bidx)
+        .bind(&encrypted_etab.numero_fiscal)
+        .bind(&numero_fiscal_bidx)
+        .bind(&encrypted_etab.registre_commerciale)
+        .bind(&encrypted_etab.type_etablissement)
+        .bind(&encrypted_etab.statut_juridique)
+        .bind(&encrypted_etab.pays)
+        .bind(&encrypted_etab.region)
+        .bind(&encrypted_etab.ville)
+        .bind(&encrypted_etab.commune)
+        .bind(&encrypted_etab.quartier)
+        .bind(&encrypted_etab.adresse)
+        .bind(&encrypted_etab.code_postal)
+        .bind(&encrypted_etab.telephone_principal)
+        .bind(&telephone_principal_bidx)
+        .bind(&encrypted_etab.telephone_secondaire)
+        .bind(&encrypted_etab.email)
+        .bind(&email_bidx)
+        .bind(&encrypted_etab.site_web)
+        .bind(&site_web_bidx)
+        .bind(&encrypted_etab.annee_scolaire_debut)
+        .bind(&encrypted_etab.annee_scolaire_fin)
+        .bind(&encrypted_etab.statut)
+        .bind(&encrypted_etab.date_creation)
+        .execute(&mut *tx)
+        .await?;
+
+        // ✅ Garantit que la ligne `licences` référencée par la FK existe,
+        // SANS modifier une ligne déjà créée par Djedje (DO NOTHING).
+        sqlx::query(
+            r#"
+            INSERT INTO licences (
+                licence_id, licence_key, id_etablissement,
+                type_licence, statut, date_expiration,
+                activations_max, activations_utilisees, duree
+            ) VALUES ($1, $2, $3, 'EDUCATION', 'ACTIVE', $4, 5, 0, $5)
+            ON CONFLICT (licence_id) DO NOTHING
+            "#
+        )
+        .bind(licence_id)
+        .bind(licence_key)
+        .bind(id_etablissement)
+        .bind(date_expiration_licence)
+        .bind(duree_licence_fr)
+        .execute(&mut *tx)
+        .await?;
+
+        let abonnement_id = Uuid::new_v4();
+        let now = Utc::now();
+        let (date_debut, date_prochain_paiement, date_fin) =
+            Self::calculer_dates_abonnement(duree, now)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO abonnements (
+                abonnement_id, id_etablissement, licence_id,
+                plan, duree,
+                montant_original, montant_remise, montant_final, devise,
+                date_debut, date_prochain_paiement, date_fin,
+                statut, renouvellement_auto
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'XOF', $9, $10, $11, 'ACTIF', true)
+            "#
+        )
+        .bind(abonnement_id)
+        .bind(id_etablissement)
+        .bind(licence_id)
+        .bind(plan)
+        .bind(duree)
+        .bind(montant_original)
+        .bind(montant_remise)
+        .bind(montant_final)
+        .bind(date_debut)
+        .bind(date_prochain_paiement)
+        .bind(date_fin)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO evenements_licence (
+                id_etablissement, licence_id, abonnement_id, type_event, message, source
+            ) VALUES ($1, $2, $3, 'ABONNEMENT_CREE', 'Création à la génération de la licence', $4)
+            "#
+        )
+        .bind(id_etablissement)
+        .bind(licence_id)
+        .bind(abonnement_id)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        info!("✅ Abonnement initial créé côté Djedje: {} (licence {})", abonnement_id, licence_id);
+        Ok((abonnement_id, true))
+    }
+
+    /// ================================================================
+    /// SCRIPT DE RATTRAPAGE — licences déjà actives sans ligne `abonnements`
+    /// ================================================================
+    ///
+    /// Parcourt les abonnements ACTIFS connus de la base PROPRE à Stardust
+    /// (`self.pool`) — c'est là que vivent plan/durée/montants pour chaque
+    /// licence générée par l'agence — et appelle `creer_abonnement_initial`
+    /// pour chacun. Sans effet sur ceux déjà présents côté Djedje
+    /// (idempotent, voir plus haut). À exécuter une fois après déploiement
+    /// de ce correctif, puis inutile (le flux de création couvre le reste).
+    pub async fn rattraper_abonnements_manquants(&self, source: &str) -> Result<RattrapageStats> {
+        info!("🔧 Rattrapage des abonnements manquants côté Djedje...");
+
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                l.licence_id, l.licence_key, l.id_etablissement, l.date_expiration, l.duree AS duree_licence,
+                a.plan, a.duree AS duree_abonnement,
+                a.montant_original, a.montant_remise, a.montant_final
+            FROM licences l
+            JOIN abonnements a ON a.licence_id = l.licence_id
+            WHERE l.statut = 'ACTIVE' AND a.statut = 'ACTIF'
+            "#
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut stats = RattrapageStats::default();
+
+        for row in rows {
+            stats.examinees += 1;
+
+            let licence_id: Uuid = row.get("licence_id");
+            let licence_key: String = row.get("licence_key");
+            let id_etablissement: Uuid = row.get("id_etablissement");
+            let date_expiration: DateTime<Utc> = row.get("date_expiration");
+            let duree_licence_fr: String = row.get("duree_licence");
+            let plan_local: String = row.get("plan");
+            let duree_local: String = row.get("duree_abonnement");
+            let montant_original: i32 = row.get("montant_original");
+            let montant_remise: i32 = row.get("montant_remise");
+            let montant_final: i32 = row.get("montant_final");
+
+            let (plan_c, duree_c) = match (
+                crate::models::plan_codes::normalize_plan(&plan_local),
+                crate::models::plan_codes::normalize_duree(&duree_local),
+            ) {
+                (Some(p), Some(d)) => (p, d),
+                _ => {
+                    warn!("⚠️ Rattrapage: plan/durée non normalisables ('{}'/'{}') pour licence {} — ignorée", plan_local, duree_local, licence_key);
+                    stats.ignorees += 1;
+                    continue;
+                }
+            };
+
+            // ✅ Établissement lu + déchiffré depuis la base PROPRE à Stardust
+            // (source de vérité locale), pour l'upsert non-destructif côté
+            // Djedje effectué à l'intérieur de creer_abonnement_initial.
+            let etab_row = match sqlx::query(
+                r#"
+                SELECT id_etablissement, nom, sigle, numero_agrement, numero_fiscal,
+                       registre_commerciale, type_etablissement, statut_juridique,
+                       pays, region, ville, commune, quartier, adresse, code_postal,
+                       telephone_principal, telephone_secondaire, email, site_web,
+                       annee_scolaire_debut, annee_scolaire_fin, statut,
+                       date_creation, date_modification, synced, sync_date
+                FROM Etablissement
+                WHERE id_etablissement = $1
+                "#
+            )
+            .bind(id_etablissement)
+            .fetch_optional(&self.pool)
+            .await
+            {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    error!("❌ Rattrapage: établissement {} introuvable côté Stardust — licence {} ignorée", id_etablissement, licence_key);
+                    stats.erreurs += 1;
+                    continue;
+                }
+                Err(e) => {
+                    error!("❌ Rattrapage: lecture établissement {} échouée: {} — licence {} ignorée", id_etablissement, e, licence_key);
+                    stats.erreurs += 1;
+                    continue;
+                }
+            };
+
+            let encrypted_etab = crate::models::etablissement::EtablissementEncrypted {
+                id_etablissement: etab_row.get::<Uuid, _>("id_etablissement").to_string(),
+                nom: etab_row.get("nom"),
+                sigle: etab_row.get("sigle"),
+                numero_agrement: etab_row.get("numero_agrement"),
+                numero_fiscal: etab_row.get("numero_fiscal"),
+                registre_commerciale: etab_row.get("registre_commerciale"),
+                type_etablissement: etab_row.get("type_etablissement"),
+                statut_juridique: etab_row.get("statut_juridique"),
+                pays: etab_row.get("pays"),
+                region: etab_row.get("region"),
+                ville: etab_row.get("ville"),
+                commune: etab_row.get("commune"),
+                quartier: etab_row.get("quartier"),
+                adresse: etab_row.get("adresse"),
+                code_postal: etab_row.get("code_postal"),
+                telephone_principal: etab_row.get("telephone_principal"),
+                telephone_secondaire: etab_row.get("telephone_secondaire"),
+                email: etab_row.get("email"),
+                site_web: etab_row.get("site_web"),
+                annee_scolaire_debut: etab_row.get("annee_scolaire_debut"),
+                annee_scolaire_fin: etab_row.get("annee_scolaire_fin"),
+                statut: etab_row.get("statut"),
+                date_creation: etab_row.get("date_creation"),
+                date_modification: etab_row.get("date_modification"),
+                synced: etab_row.get::<i32, _>("synced") as i64,
+                sync_date: etab_row.get::<Option<DateTime<Utc>>, _>("sync_date").map(|d| d.to_rfc3339()),
+            };
+
+            let key = self.key_manager.get_current_key();
+            let etablissement = match encrypted_etab.decrypt(&key.key) {
+                Ok(e) => e,
+                Err(e) => {
+                    error!("❌ Rattrapage: déchiffrement établissement {} échoué: {} — licence {} ignorée", id_etablissement, e, licence_key);
+                    stats.erreurs += 1;
+                    continue;
+                }
+            };
+
+            match self.creer_abonnement_initial(
+                &etablissement,
+                licence_id,
+                &licence_key,
+                plan_c,
+                duree_c,
+                &duree_licence_fr,
+                montant_original,
+                montant_remise,
+                montant_final,
+                date_expiration,
+                source,
+            ).await {
+                Ok((_, true)) => stats.creees += 1,
+                Ok((_, false)) => stats.deja_existantes += 1,
+                Err(e) => {
+                    error!("❌ Rattrapage: échec pour licence {}: {:?}", licence_key, e);
+                    stats.erreurs += 1;
+                }
+            }
+        }
+
+        info!(
+            "✅ Rattrapage terminé: {} examinées, {} créées, {} déjà existantes, {} ignorées, {} erreurs",
+            stats.examinees, stats.creees, stats.deja_existantes, stats.ignorees, stats.erreurs
+        );
+
+        Ok(stats)
     }
 
     /// Réactive un abonnement après paiement reçu à l'agence : remet

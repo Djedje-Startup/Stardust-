@@ -136,7 +136,7 @@ async fn main() -> std::io::Result<()> {
     // 6. Scheduler de maintenance (expirations, auto-revoke, nettoyage) — le
     // même que côté desktop, mais c'est désormais CE process qui en a la
     // responsabilité tant qu'il tourne (pas besoin de l'app desktop ouverte).
-    match services::abonnement::init_abonnement_service(pg_pool.clone(), djedje_pool.clone()).await {
+    match services::abonnement::init_abonnement_service(pg_pool.clone(), djedje_pool.clone(), key_manager.clone()).await {
         Ok(abonnement_service) => {
             info!("🕐 Starting expiration scheduler...");
             tokio::spawn(async move {

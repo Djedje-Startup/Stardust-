@@ -580,13 +580,14 @@ pub async fn reactiver_abonnement_agence(
     abonnement_id: String,
     pool: tauri::State<'_, PgPool>,
     djedje_pool: tauri::State<'_, DjedjePool>,
+    key_manager: tauri::State<'_, CryptoKeyManager>,
 ) -> Result<Value, String> {
     info!("🔄 Réactivation agence demandée pour l'abonnement: {}", abonnement_id);
 
     let id = Uuid::parse_str(&abonnement_id)
         .map_err(|e| format!("abonnement_id invalide: {}", e))?;
 
-    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone());
+    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
     service
         .reactiver_abonnement(id, "stardust")
         .await
@@ -607,13 +608,14 @@ pub async fn suspendre_abonnement_agence(
     abonnement_id: String,
     pool: tauri::State<'_, PgPool>,
     djedje_pool: tauri::State<'_, DjedjePool>,
+    key_manager: tauri::State<'_, CryptoKeyManager>,
 ) -> Result<Value, String> {
     info!("⏸️ Suspension agence demandée pour l'abonnement: {}", abonnement_id);
 
     let id = Uuid::parse_str(&abonnement_id)
         .map_err(|e| format!("abonnement_id invalide: {}", e))?;
 
-    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone());
+    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
     service
         .desactiver_abonnement(id, "SUSPENDU", "stardust")
         .await
@@ -634,13 +636,14 @@ pub async fn annuler_abonnement_agence(
     abonnement_id: String,
     pool: tauri::State<'_, PgPool>,
     djedje_pool: tauri::State<'_, DjedjePool>,
+    key_manager: tauri::State<'_, CryptoKeyManager>,
 ) -> Result<Value, String> {
     info!("⛔ Annulation agence demandée pour l'abonnement: {}", abonnement_id);
 
     let id = Uuid::parse_str(&abonnement_id)
         .map_err(|e| format!("abonnement_id invalide: {}", e))?;
 
-    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone());
+    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
     service
         .desactiver_abonnement(id, "ANNULE", "stardust")
         .await
@@ -652,5 +655,31 @@ pub async fn annuler_abonnement_agence(
     Ok(json!({
         "success": true,
         "message": "Abonnement annulé"
+    }))
+}
+
+/// ✅ Rattrapage : crée les lignes `abonnements` manquantes côté Djedje pour
+/// toutes les licences déjà actives (générées avant ce correctif). Idempotent
+/// — se relancer sans risque, ne recrée jamais un abonnement déjà présent.
+#[command]
+pub async fn rattraper_abonnements_manquants(
+    pool: tauri::State<'_, PgPool>,
+    djedje_pool: tauri::State<'_, DjedjePool>,
+    key_manager: tauri::State<'_, CryptoKeyManager>,
+) -> Result<Value, String> {
+    info!("🔧 Rattrapage des abonnements manquants (Djedje) demandé");
+
+    let service = AbonnementService::new(pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
+    let stats = service
+        .rattraper_abonnements_manquants("stardust-rattrapage")
+        .await
+        .map_err(|e| {
+            error!("❌ Rattrapage échoué: {:?}", e);
+            e.to_string()
+        })?;
+
+    Ok(json!({
+        "success": true,
+        "stats": stats
     }))
 }

@@ -4,6 +4,11 @@ version = "0.1.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
+# ✅ `src/bin/stardust_server.rs` (serveur headless, voir Dockerfile) ajoute un
+# second binaire au crate — sans ça, `cargo run` (utilisé par `tauri dev`) ne
+# sait plus lequel lancer. L'app desktop reste la cible par défaut ; lancer le
+# serveur explicitement avec `cargo run --bin stardust_server`.
+default-run = "Stardust"
 
 [lib]
 name = "Stardust"

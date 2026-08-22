@@ -845,21 +845,26 @@ impl LicenceService {
             let prix: i32 = row.get("prix");
             let grace_period: i32 = row.get::<Option<i32>, _>("grace_period_jours").unwrap_or(7);
             
+            // ⚠️ `offres.duree` (catalogue LOCAL, propre à Stardust) est en
+            // codes français (MENSUEL/TRIMESTRIEL/...) — pas les codes anglais
+            // du contrat partagé avec Djedje (models::plan_codes). Ne pas les
+            // confondre : utiliser ici des codes anglais faisait toujours
+            // retomber sur le défaut `_ => 30` quelle que soit l'offre réelle.
             let days = match duree.as_str() {
-                "MONTHLY" => 30,
-                "QUARTERLY" => 90,
-                "SEMESTER" => 180,
-                "YEARLY" => 365,
-                "LIFETIME" => 36500,
+                "MENSUEL" => 30,
+                "TRIMESTRIEL" => 90,
+                "SEMESTRIEL" => 180,
+                "ANNUEL" => 365,
+                "A_VIE" => 36500,
                 _ => 30,
             };
-            
+
             info!("📋 Offre trouvée pour {}: {} ({} jours)", data.plan, duree, days);
-            
+
             (duree, days, prix, grace_period)
         } else {
             warn!("⚠️ Aucune offre trouvée pour '{}', utilisation des valeurs par défaut", data.plan);
-            (crate::models::plan_codes::MONTHLY.to_string(), 30, 10000, 7)
+            ("MENSUEL".to_string(), 30, 10000, 7)
         };
 
         let expires_at = now + Duration::days(days);

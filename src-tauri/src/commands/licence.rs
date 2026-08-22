@@ -41,14 +41,28 @@ async fn resolve_remote_abonnement_id(pg_pool: &PgPool, licence_key: &str) -> Op
 // FONCTION UTILITAIRE - Capitaliser le plan
 // ================================================================
 
-/// ✅ Normalise un plan vers l'un des 3 codes canoniques STANDARD/PREMIUM/GOLDEN
-/// (contrat de données partagé avec Djedje — CHECK constraint stricte côté SQL).
-/// Tolère les anciens noms Stardust ("Basic"/"Gold") pour ne pas casser les
-/// saisies existantes, mais retourne toujours un code canonique en sortie.
+/// ✅ Capitalise le plan pour qu'il corresponde au catalogue local `offres`
+/// (table PROPRE à Stardust — "Basic"/"Premium"/"Gold" — voir offre_exists
+/// ci-dessous). ⚠️ NE PAS confondre avec les codes canoniques STANDARD/
+/// PREMIUM/GOLDEN du contrat partagé avec Djedje (models::plan_codes) : ceux-
+/// là ne concernent QUE l'écriture directe dans la base djedje (abonnements/
+/// paiements_plan), pas ce catalogue local. Les normaliser ici cassait la
+/// recherche d'offre (plus aucune correspondance trouvée => création de
+/// licence silencieusement rejetée).
 fn capitalize_plan(plan: &str) -> String {
-    crate::models::plan_codes::normalize_plan(plan)
-        .unwrap_or(crate::models::plan_codes::STANDARD)
-        .to_string()
+    let lower = plan.to_lowercase();
+    match lower.as_str() {
+        "basic" => "Basic".to_string(),
+        "premium" => "Premium".to_string(),
+        "gold" => "Gold".to_string(),
+        _ => {
+            let mut chars = lower.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        }
+    }
 }
 
 // ================================================================
@@ -363,6 +377,8 @@ pub async fn create_licence(
     pool: tauri::State<'_, SqlitePool>,
     key_manager: tauri::State<'_, CryptoKeyManager>,
     sync_service: tauri::State<'_, std::sync::Arc<crate::sync::SyncService>>,
+    pg_pool: tauri::State<'_, PgPool>,
+    djedje_pool: tauri::State<'_, DjedjePool>,
 ) -> Result<Value, String> {
     info!("🆕 CREATE_LICENCE called: {}", data.school_name);
     
@@ -444,7 +460,7 @@ pub async fn create_licence(
     .fetch_optional(&*pool)
     .await
     .map_err(|e| e.to_string())?
-    .unwrap_or_else(|| "MONTHLY".to_string());
+    .unwrap_or_else(|| "MENSUEL".to_string());
 
     let abonnement_row = sqlx::query(
         r#"
@@ -505,6 +521,50 @@ pub async fn create_licence(
 
     info!("✅ LICENCE EXPORTED with établissement: {}", etablissement.nom);
     sync_service.trigger();
+
+    // ✅ Djedje ne fabrique jamais de ligne `abonnements` de son côté —
+    // Stardust est seule autorité sur l'abonnement. Sans ce write direct
+    // vers la base partagée, l'établissement reste "sans abonnement actif"
+    // aux yeux de Djedje même après activation. N'écrit QUE dans
+    // abonnements/evenements_licence (+ un upsert non-destructif de
+    // licences pour satisfaire la FK) — ne touche pas à activation_keys/
+    // licences locaux, déjà corrects.
+    if let Ok(licence_uuid) = Uuid::parse_str(&abonnement.licence_id) {
+        let plan_canonique = crate::models::plan_codes::normalize_plan(&abonnement.plan);
+        let duree_canonique = crate::models::plan_codes::normalize_duree(&abonnement.duree);
+        let date_expiration_licence = chrono::DateTime::parse_from_rfc3339(&expires_at_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        match (plan_canonique, duree_canonique) {
+            (Some(plan_c), Some(duree_c)) => {
+                let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
+                // ✅ Passe l'établissement complet (déjà connu localement) :
+                // creer_abonnement_initial l'upsert côté Djedje si besoin
+                // (satisfait la FK abonnements.id_etablissement).
+                if let Err(e) = remote_service.creer_abonnement_initial(
+                    &etablissement.to_etablissement(),
+                    licence_uuid,
+                    &key_text,
+                    plan_c,
+                    duree_c,
+                    &abonnement.duree,
+                    abonnement.montant_original,
+                    abonnement.montant_remise,
+                    abonnement.montant_final,
+                    date_expiration_licence,
+                    "stardust",
+                ).await {
+                    error!("❌ Création abonnement initial (Djedje) échouée pour licence {}: {:?}", key_text, e);
+                }
+            }
+            _ => {
+                error!("❌ Plan/durée non normalisables ('{}'/'{}') — abonnement Djedje non créé pour {}", abonnement.plan, abonnement.duree, key_text);
+            }
+        }
+    } else {
+        error!("❌ licence_id/id_etablissement invalides — abonnement Djedje non créé pour {}", key_text);
+    }
 
     let jours = if let Ok(expiry) = chrono::DateTime::parse_from_rfc3339(&expires_at_str) {
         let expiry = expiry.with_timezone(&Utc);
@@ -616,7 +676,7 @@ pub async fn revoke_licence(
     // licences + evenements_licence dans une transaction) — sans quoi Djedje ne
     // verrait le changement qu'à la prochaine synchro locale→remote.
     if let Some(abonnement_id) = resolve_remote_abonnement_id(&djedje_pool.inner().0, &licence.key_text).await {
-        let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone());
+        let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
         if let Err(e) = remote_service.desactiver_abonnement(abonnement_id, "ANNULE", "stardust").await {
             error!("❌ Propagation distante (révocation) échouée pour {}: {:?}", licence.key_text, e);
         }
@@ -685,7 +745,7 @@ pub async fn suspend_licence(
 
     // ✅ Propagation temps réel vers la base partagée avec Djedje.
     if let Some(abonnement_id) = resolve_remote_abonnement_id(&djedje_pool.inner().0, &licence.key_text).await {
-        let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone());
+        let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
         if let Err(e) = remote_service.desactiver_abonnement(abonnement_id, "SUSPENDU", "stardust").await {
             error!("❌ Propagation distante (suspension) échouée pour {}: {:?}", licence.key_text, e);
         }
@@ -756,7 +816,7 @@ pub async fn reactivate_licence(
     // date_debut/date_prochain_paiement/date_fin depuis la durée, repasse la
     // licence distante ACTIVE, journalise l'événement — le tout transactionnel.
     if let Some(abonnement_id) = resolve_remote_abonnement_id(&djedje_pool.inner().0, &licence.key_text).await {
-        let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone());
+        let remote_service = AbonnementService::new(pg_pool.inner().clone(), djedje_pool.inner().0.clone(), key_manager.inner().clone());
         if let Err(e) = remote_service.reactiver_abonnement(abonnement_id, "stardust").await {
             error!("❌ Propagation distante (réactivation) échouée pour {}: {:?}", licence.key_text, e);
         }
@@ -961,7 +1021,7 @@ pub async fn create_test_licence(
             plan, duree, montant_original, montant_remise, montant_final,
             devise, date_debut, date_prochain_paiement, date_fin,
             statut, renouvellement_auto, metadata, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'MONTHLY', ?, 0, ?, 'XOF', ?, ?, ?, 'ACTIF', 1, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, 'MENSUEL', ?, 0, ?, 'XOF', ?, ?, ?, 'ACTIF', 1, ?, ?, ?)
         "#
     )
     .bind(&abonnement_id)

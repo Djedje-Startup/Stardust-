@@ -66,6 +66,7 @@ pub fn run() {
             commands::abonnement::reactiver_abonnement_agence,
             commands::abonnement::suspendre_abonnement_agence,
             commands::abonnement::annuler_abonnement_agence,
+            commands::abonnement::rattraper_abonnements_manquants,
             
             // ---- OFFRES ----
             commands::offre::get_all_offres,
@@ -252,7 +253,7 @@ pub fn run() {
                                     // 9. ✅ Démarrer le scheduler (vérification des expirations)
                                     // — a besoin des DEUX bases (Stardust + Djedje).
                                     if let Some(djedje_pool) = djedje_pool.clone() {
-                                        match services::abonnement::init_abonnement_service(pg_pool.clone(), djedje_pool).await {
+                                        match services::abonnement::init_abonnement_service(pg_pool.clone(), djedje_pool, key_manager.clone()).await {
                                             Ok(abonnement_service) => {
                                                 info!("🕐 Starting expiration scheduler...");
                                                 tauri::async_runtime::spawn(async move {
