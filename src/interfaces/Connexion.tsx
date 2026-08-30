@@ -1,7 +1,18 @@
 import { useState, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
+
+export interface AuthUser {
+  id: number;
+  name: string;
+  email: string;
+  role: "superadmin" | "admin" | "receptionniste";
+  status: string;
+  must_change_password: boolean;
+  is_immutable: boolean;
+}
 
 interface LoginProps {
-  onLogin?: () => void;
+  onLogin?: (user: AuthUser, passwordUsed: string) => void;
 }
 
 export default function Login({ onLogin }: LoginProps) {
@@ -17,7 +28,7 @@ export default function Login({ onLogin }: LoginProps) {
     return () => clearTimeout(t);
   }, []);
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError("");
     if (!name.trim() || !password.trim()) {
@@ -25,10 +36,21 @@ export default function Login({ onLogin }: LoginProps) {
       return;
     }
     setLoading(true);
-    setTimeout(() => {
+    try {
+      const result = await invoke<{ success: boolean; error?: string; user?: AuthUser }>(
+        "login",
+        { request: { email: name.trim(), password } }
+      );
+      if (result.success && result.user) {
+        onLogin?.(result.user, password);
+      } else {
+        setError(result.error || "Email ou mot de passe incorrect.");
+      }
+    } catch (err) {
+      setError(`Erreur de connexion: ${err}`);
+    } finally {
       setLoading(false);
-      onLogin?.();
-    }, 1400);
+    }
   }
 
   return (
@@ -113,14 +135,14 @@ export default function Login({ onLogin }: LoginProps) {
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"/>
                 </svg>
-                Nom d'utilisateur
+                Email
               </label>
               <div className={`relative bg-[#0d1117] border transition-colors duration-200 ${name ? 'border-[#30363d]' : 'border-[#21262d]'} focus-within:border-[#388bfd]`}>
                 <input
                   id="ln-name"
-                  type="text"
+                  type="email"
                   autoComplete="username"
-                  placeholder="Entrez votre nom…"
+                  placeholder="vous@stardust.com"
                   value={name}
                   onChange={(e) => { setName(e.target.value); setError(""); }}
                   className="w-full bg-transparent border-none outline-none py-3 pr-11 pl-3.5 font-['IBM_Plex_Mono'] text-[13px] text-[#e6edf3] placeholder:text-[#30363d]"

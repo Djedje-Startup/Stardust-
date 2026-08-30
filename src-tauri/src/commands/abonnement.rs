@@ -800,13 +800,14 @@ pub async fn changer_offre_abonnement_agence(
         request.abonnement_id, request.nouvelle_offre_id
     );
 
-    let actuel = sqlx::query("SELECT plan FROM abonnements WHERE abonnement_id = ?")
+    let actuel = sqlx::query("SELECT plan, duree FROM abonnements WHERE abonnement_id = ?")
         .bind(&request.abonnement_id)
         .fetch_optional(sqlite_pool.inner())
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Abonnement introuvable".to_string())?;
     let plan_actuel: String = actuel.get("plan");
+    let duree_actuelle: String = actuel.get("duree");
 
     let offre = sqlx::query(
         "SELECT nom, duree, prix, prix_original FROM offres WHERE offre_id = ? AND statut = 'ACTIF'"
@@ -831,12 +832,35 @@ pub async fn changer_offre_abonnement_agence(
         }
     }
 
-    if rang_plan(&nom_offre) <= rang_plan(&plan_actuel) {
+    // ✅ Une "montée de gamme" couvre deux cas : passer à un plan supérieur
+    // (STANDARD -> PREMIUM -> GOLDEN, quelle que soit la durée), OU rester
+    // sur le même plan mais passer à un engagement plus long (ex: Golden
+    // Mensuel -> Golden Trimestriel/Annuel). Avant ce correctif, seul le
+    // premier cas était accepté : un simple changement de durée sur le même
+    // plan était rejeté comme "pas une montée de gamme", alors que c'est
+    // précisément ce que l'agence demande le plus souvent.
+    fn rang_duree(duree: &str) -> i32 {
+        match crate::models::plan_codes::normalize_duree(duree) {
+            Some(d) if d == crate::models::plan_codes::MONTHLY => 0,
+            Some(d) if d == crate::models::plan_codes::QUARTERLY => 1,
+            Some(d) if d == crate::models::plan_codes::SEMESTER => 2,
+            Some(d) if d == crate::models::plan_codes::YEARLY => 3,
+            Some(d) if d == crate::models::plan_codes::LIFETIME => 4,
+            _ => -1,
+        }
+    }
+
+    let rang_plan_nouveau = rang_plan(&nom_offre);
+    let rang_plan_actuel = rang_plan(&plan_actuel);
+    let est_montee_gamme = rang_plan_nouveau > rang_plan_actuel
+        || (rang_plan_nouveau == rang_plan_actuel && rang_duree(&duree_offre) > rang_duree(&duree_actuelle));
+
+    if !est_montee_gamme {
         return Ok(json!({
             "success": false,
             "error": format!(
-                "'{}' n'est pas une montée de gamme par rapport au plan actuel ('{}').",
-                nom_offre, plan_actuel
+                "'{}' ({}) n'est ni un plan supérieur ni un engagement plus long que l'offre actuelle ('{}', {}).",
+                nom_offre, duree_offre, plan_actuel, duree_actuelle
             )
         }));
     }

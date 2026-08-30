@@ -100,7 +100,16 @@ pub fn run() {
             commands::ip_restrict::add_allowed_ip,
             commands::ip_restrict::remove_allowed_ip,
             commands::ip_restrict::get_allowed_ips,
-            
+
+            // ---- AUTHENTIFICATION / COMPTES ADMIN ----
+            commands::auth::login,
+            commands::auth::change_password,
+            commands::auth::list_users,
+            commands::auth::create_user,
+            commands::auth::set_user_status,
+            commands::auth::update_user_role,
+            commands::auth::reset_user_password,
+
             // ---- STATUT ----
             get_app_status,
         ])
@@ -153,7 +162,11 @@ pub fn run() {
                                 Ok(_) => info!("✅ SQLite migrations executed"),
                                 Err(e) => error!("❌ SQLite migrations failed: {}", e),
                             }
-                            
+
+                            // ✅ Crée le compte superadmin par défaut si aucun compte
+                            // admin n'existe encore (première exécution).
+                            commands::auth::ensure_default_superadmin(&pool).await;
+
                             app_handle.manage(pool.clone());
                             
                             // 4. Initialiser PostgreSQL (base en ligne)

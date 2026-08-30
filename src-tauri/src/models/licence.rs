@@ -294,6 +294,11 @@ pub struct LicenseDetails {
 pub struct CreateLicenceRequest {
     pub school_name: String,
     pub plan: String,
+    /// ✅ Identifiant de l'offre choisie dans le catalogue local `offres`
+    /// (envoyé par le frontend). Permet de résoudre l'offre exacte
+    /// (nom + durée) sans dépendre d'une correspondance textuelle fragile
+    /// sur `plan` — voir `commands::licence::create_licence`.
+    pub offre_id: Option<String>,
     pub hw_lock: bool,
     pub two_fa: bool,
     pub ip_restrict: bool,

@@ -11,6 +11,8 @@ import EtablissementsPage from '../components/Etablissements';
 import CaissePage        from '../components/Caisse';
 import Dashboard         from '../components/Dashboard';
 import Toast             from '../components/Toast';
+import AdminPanel        from '../components/AdminPanel';
+import type { AuthUser } from './Connexion';
 
 interface NavItem {
   id: string;
@@ -28,10 +30,29 @@ interface ToastMessage {
 type NotificationType = 'green' | 'red' | 'amber' | 'blue';
 
 interface AccueilProps {
+  user: AuthUser;
   onLogout?: () => void;
 }
 
-export default function Accueil({ onLogout }: AccueilProps) {
+// ✅ Pages accessibles par rôle. 'settings' (interface d'administration des
+// comptes) n'existe que pour le superadmin. Le/la réceptionniste n'a que le
+// dashboard (lecture) + les abonnements (uniquement pour y réactiver un
+// abonnement — la page elle-même masque déjà les autres actions selon le
+// rôle, voir Abonnement.tsx).
+const PAGES_BY_ROLE: Record<AuthUser['role'], string[]> = {
+  superadmin: ['dashboard', 'etablissements', 'keys', 'subscriptions', 'offres', 'caisse', 'settings'],
+  admin: ['dashboard', 'etablissements', 'keys', 'subscriptions', 'offres'],
+  receptionniste: ['dashboard', 'subscriptions'],
+};
+
+const ROLE_LABELS: Record<AuthUser['role'], string> = {
+  superadmin: 'Super Admin',
+  admin: 'Administrateur',
+  receptionniste: 'Réceptionniste',
+};
+
+export default function Accueil({ user, onLogout }: AccueilProps) {
+  const allowedPages = PAGES_BY_ROLE[user.role];
   const [currentPage, setCurrentPage] = useState<string>('dashboard');  // ✅ Changé: dashboard par défaut
   const [navOpen, setNavOpen] = useState<boolean>(false);
   const [navCollapsed, setNavCollapsed] = useState<boolean>(false);
@@ -63,7 +84,7 @@ export default function Accueil({ onLogout }: AccueilProps) {
     onLogout?.();
   };
 
-  const navItems: NavItem[] = [
+  const allNavItems: NavItem[] = [
     { id: 'dashboard', icon: FiHome, label: 'Dashboard', badge: '5', badgeColor: 'amber' },
     { id: 'etablissements', icon: FiUsers, label: 'Établissements', badge: '12', badgeColor: 'green' },
     { id: 'keys', icon: FiKey, label: "Clés d'activation", badge: '5' },
@@ -71,6 +92,7 @@ export default function Accueil({ onLogout }: AccueilProps) {
     { id: 'offres', icon: FiTag, label: 'Offres', badge: '8', badgeColor: 'green' },
     { id: 'caisse', icon: FiDollarSign, label: 'Caisse' },
   ];
+  const navItems: NavItem[] = allNavItems.filter(item => allowedPages.includes(item.id));
 
   const pageTitles: Record<string, string> = {
     dashboard: 'Dashboard',
@@ -79,10 +101,11 @@ export default function Accueil({ onLogout }: AccueilProps) {
     subscriptions: 'Abonnements',
     offres: 'Gestion des Offres',
     caisse: 'Caisse',
-    settings: 'Paramètres',
+    settings: 'Administration',
   };
 
   const navigateTo = (pageId: string) => {
+    if (!allowedPages.includes(pageId)) return;
     setCurrentPage(pageId);
     if (isMobile) {
       setNavOpen(false);
@@ -96,6 +119,12 @@ export default function Accueil({ onLogout }: AccueilProps) {
   };
 
   const renderPage = () => {
+    // ✅ Filet de sécurité : si l'onglet courant n'est plus autorisé pour ce
+    // rôle (ex: session restaurée après un changement de rôle), on retombe
+    // sur le dashboard plutôt que d'afficher une page non permise.
+    if (!allowedPages.includes(currentPage)) {
+      return <Dashboard onNotify={showNotification} />;
+    }
     switch (currentPage) {
       case 'dashboard':
         return <Dashboard onNotify={showNotification} />;
@@ -104,13 +133,13 @@ export default function Accueil({ onLogout }: AccueilProps) {
       case 'keys':
         return <KeysPage onNotify={showNotification} />;
       case 'subscriptions':
-        return <SubscriptionsPage onNotify={showNotification} />;
+        return <SubscriptionsPage onNotify={showNotification} role={user.role} />;
       case 'offres':
-        return <OffresPage onNotify={showNotification} />;
+        return <OffresPage onNotify={showNotification} role={user.role} />;
       case 'caisse':
         return <CaissePage onNotify={showNotification} />;
       case 'settings':
-        return <div className="text-[#e6edf3]">Paramètres</div>;
+        return <AdminPanel currentUser={user} onNotify={showNotification} />;
       default:
         return <Dashboard onNotify={showNotification} />;
     }
@@ -200,27 +229,29 @@ export default function Accueil({ onLogout }: AccueilProps) {
           ))}
         </div>
 
-        <div className={`mt-auto ${navCollapsed && !isMobile ? 'px-1 py-4' : 'px-3 py-4'}`}>
-          <div className={`text-[10px] font-semibold tracking-[1.2px] uppercase text-[#484f58] mb-2 whitespace-nowrap ${navCollapsed && !isMobile ? 'text-center px-0' : 'px-2'}`}>
-            {(!navCollapsed || isMobile) ? 'Système' : '···'}
+        {user.role === 'superadmin' && (
+          <div className={`mt-auto ${navCollapsed && !isMobile ? 'px-1 py-4' : 'px-3 py-4'}`}>
+            <div className={`text-[10px] font-semibold tracking-[1.2px] uppercase text-[#484f58] mb-2 whitespace-nowrap ${navCollapsed && !isMobile ? 'text-center px-0' : 'px-2'}`}>
+              {(!navCollapsed || isMobile) ? 'Système' : '···'}
+            </div>
+            <button
+              className={`group relative flex items-center gap-3 px-3 py-2.5 text-[#8b949e] cursor-pointer text-[13.5px] transition-all duration-200 border-none bg-transparent w-full text-left mb-0.5 whitespace-nowrap hover:text-[#e6edf3] hover:bg-[#161b22] ${currentPage === 'settings' ? '!text-[#e6edf3] !bg-[#1c2330]' : ''} ${navCollapsed && !isMobile ? 'justify-center px-0' : ''}`}
+              onClick={() => navigateTo('settings')}
+              type="button"
+              title={navCollapsed && !isMobile ? 'Administration' : undefined}
+            >
+              {currentPage === 'settings' && (
+                <div className="absolute left-0 top-0 bottom-0 w-0.5 bg-[#388bfd]" />
+              )}
+              <FiSettings size={18} className="flex-shrink-0" />
+              {(!navCollapsed || isMobile) && (
+                <span className="flex-1 text-left">Administration</span>
+              )}
+            </button>
           </div>
-          <button
-            className={`group relative flex items-center gap-3 px-3 py-2.5 text-[#8b949e] cursor-pointer text-[13.5px] transition-all duration-200 border-none bg-transparent w-full text-left mb-0.5 whitespace-nowrap hover:text-[#e6edf3] hover:bg-[#161b22] ${currentPage === 'settings' ? '!text-[#e6edf3] !bg-[#1c2330]' : ''} ${navCollapsed && !isMobile ? 'justify-center px-0' : ''}`}
-            onClick={() => navigateTo('settings')}
-            type="button"
-            title={navCollapsed && !isMobile ? 'Paramètres' : undefined}
-          >
-            {currentPage === 'settings' && (
-              <div className="absolute left-0 top-0 bottom-0 w-0.5 bg-[#388bfd]" />
-            )}
-            <FiSettings size={18} className="flex-shrink-0" />
-            {(!navCollapsed || isMobile) && (
-              <span className="flex-1 text-left">Paramètres</span>
-            )}
-          </button>
-        </div>
+        )}
 
-        <div className={`border-t border-[#21262d] ${navCollapsed && !isMobile ? 'p-4' : 'p-4'}`}>
+        <div className={`border-t border-[#21262d] ${navCollapsed && !isMobile ? 'p-4' : 'p-4'} ${user.role !== 'superadmin' ? 'mt-auto' : ''}`}>
           <button className={`flex items-center gap-3 px-3 py-2 cursor-pointer border-none bg-transparent w-full transition-all duration-200 hover:bg-[#161b22] ${navCollapsed && !isMobile ? 'justify-center px-0' : ''}`} type="button" onClick={handleLogout}>
             <div className="w-9 h-9 bg-[#388bfd] flex items-center justify-center text-white">
               <FiUser size={16} />
@@ -228,8 +259,8 @@ export default function Accueil({ onLogout }: AccueilProps) {
             {(!navCollapsed || isMobile) && (
               <>
                 <div className="flex-1 min-w-0 text-left">
-                  <div className="text-[13px] font-semibold text-[#e6edf3]">Admin</div>
-                  <div className="text-[11px] text-[#484f58]">Super Admin</div>
+                  <div className="text-[13px] font-semibold text-[#e6edf3] truncate">{user.name}</div>
+                  <div className="text-[11px] text-[#484f58]">{ROLE_LABELS[user.role]}</div>
                 </div>
                 <FiLogOut size={16} className="text-[#484f58] transition-transform duration-200 group-hover:text-[#f85149] group-hover:translate-x-1" />
               </>
@@ -283,7 +314,7 @@ export default function Accueil({ onLogout }: AccueilProps) {
             aria-expanded={profileOpen}
             onClick={() => setProfileOpen(v => !v)}
           >
-            <span className="text-sm font-semibold">A</span>
+            <span className="text-sm font-semibold">{user.name.charAt(0).toUpperCase()}</span>
           </button>
         </header>
 

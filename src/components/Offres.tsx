@@ -112,16 +112,18 @@ const I = {
 // COMPOSANTS
 // ================================================================
 
-function OffreCard({ 
-  offre, 
-  onEdit, 
+function OffreCard({
+  offre,
+  onEdit,
   onDelete,
-  onView 
-}: { 
-  offre: Offre; 
-  onEdit: (offre: Offre) => void; 
+  onView,
+  canManage,
+}: {
+  offre: Offre;
+  onEdit: (offre: Offre) => void;
   onDelete: (offre: Offre) => void;
   onView: (offre: Offre) => void;
+  canManage: boolean;
 }) {
   const statutColors = {
     "ACTIF": "bg-[rgba(57,211,83,0.15)] text-[#39d353] border-[rgba(57,211,83,0.3)]",
@@ -214,24 +216,28 @@ function OffreCard({
       </div>
 
       <div className="p-3 border-t border-[#21262d] bg-[#161b22] flex gap-1.5">
-        <button 
+        <button
           className="flex-1 inline-flex items-center justify-center gap-1.5 h-[30px] px-2.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#30363d] hover:text-[#e6edf3] hover:bg-[#161b22]"
           onClick={() => onView(offre)}
         >
           <Ico d={I.eye} s={12}/> Détails
         </button>
-        <button 
-          className="flex-1 inline-flex items-center justify-center gap-1.5 h-[30px] px-2.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#388bfd] hover:text-[#388bfd] hover:bg-[rgba(56,139,253,0.08)]"
-          onClick={() => onEdit(offre)}
-        >
-          <Ico d={I.edit} s={12}/> Modifier
-        </button>
-        <button 
-          className="flex-1 inline-flex items-center justify-center gap-1.5 h-[30px] px-2.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#f85149] hover:text-[#f85149] hover:bg-[rgba(248,81,73,0.08)]"
-          onClick={() => onDelete(offre)}
-        >
-          <Ico d={I.trash} s={12}/> Supprimer
-        </button>
+        {canManage && (
+          <>
+            <button
+              className="flex-1 inline-flex items-center justify-center gap-1.5 h-[30px] px-2.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#388bfd] hover:text-[#388bfd] hover:bg-[rgba(56,139,253,0.08)]"
+              onClick={() => onEdit(offre)}
+            >
+              <Ico d={I.edit} s={12}/> Modifier
+            </button>
+            <button
+              className="flex-1 inline-flex items-center justify-center gap-1.5 h-[30px] px-2.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#f85149] hover:text-[#f85149] hover:bg-[rgba(248,81,73,0.08)]"
+              onClick={() => onDelete(offre)}
+            >
+              <Ico d={I.trash} s={12}/> Supprimer
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
@@ -241,8 +247,9 @@ function OffreCard({
 // COMPOSANT PRINCIPAL
 // ================================================================
 
-export default function Offres({ onNotify }: { onNotify?: (message: string, type: string) => void }) {
+export default function Offres({ onNotify, role }: { onNotify?: (message: string, type: string) => void; role: 'superadmin' | 'admin' | 'receptionniste' }) {
   const notify = onNotify || ((message: string, type: string) => console.log(message, type));
+  const canManage = role === 'superadmin';
   
   // États
   const [offres, setOffres] = useState<Offre[]>([]);
@@ -481,12 +488,14 @@ export default function Offres({ onNotify }: { onNotify?: (message: string, type
           </div>
         </div>
         <div className="flex gap-2">
-          <button 
-            className="inline-flex items-center gap-1.5 h-[34px] px-3.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#30363d] hover:text-[#e6edf3] hover:bg-[#161b22]"
-            onClick={() => { resetForm(); setModal("create"); }}
-          >
-            <Ico d={I.plus} s={13}/> Nouvelle offre
-          </button>
+          {canManage && (
+            <button
+              className="inline-flex items-center gap-1.5 h-[34px] px-3.5 text-xs font-medium cursor-pointer transition-all duration-150 bg-transparent border border-[#21262d] text-[#8b949e] hover:border-[#30363d] hover:text-[#e6edf3] hover:bg-[#161b22]"
+              onClick={() => { resetForm(); setModal("create"); }}
+            >
+              <Ico d={I.plus} s={13}/> Nouvelle offre
+            </button>
+          )}
         </div>
       </div>
 
@@ -550,6 +559,7 @@ export default function Offres({ onNotify }: { onNotify?: (message: string, type
               onEdit={openEditModal}
               onDelete={handleDelete}
               onView={(o) => { setViewingOffre(o); setModal("view"); }}
+              canManage={canManage}
             />
           ))
         )}

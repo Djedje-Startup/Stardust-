@@ -56,11 +56,24 @@ fn capitalize_plan(plan: &str) -> String {
         "premium" => "Premium".to_string(),
         "gold" => "Gold".to_string(),
         _ => {
-            let mut chars = lower.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-            }
+            // ✅ Titre chaque mot (pas seulement le premier caractère) : un
+            // plan comme "Gold Trimestriel" devenait "Gold trimestriel"
+            // (un seul mot capitalisé) et ne correspondait alors plus, en
+            // comparaison sensible à la casse, au nom réel de l'offre
+            // ("Gold Trimestriel") — la création de licence échouait avec
+            // "Plan non disponible" pour toute offre au nom composé
+            // (Basic/Premium/Gold Trimestriel/Annuel/À vie).
+            lower
+                .split(' ')
+                .map(|word| {
+                    let mut chars = word.chars();
+                    match chars.next() {
+                        None => String::new(),
+                        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
         }
     }
 }
@@ -71,10 +84,12 @@ fn capitalize_plan(plan: &str) -> String {
 
 /// ✅ Vérifie si une offre existe pour le plan donné
 async fn offre_exists(pool: &SqlitePool, plan: &str) -> Result<bool, String> {
+    // ✅ Comparaison insensible à la casse (COLLATE NOCASE) : filet de
+    // sécurité en plus de la correction de `capitalize_plan` ci-dessus.
     let exists = sqlx::query_scalar::<_, i64>(
         r#"
-        SELECT 1 FROM offres 
-        WHERE (nom = ? OR code = ?) 
+        SELECT 1 FROM offres
+        WHERE (nom = ? COLLATE NOCASE OR code = ? COLLATE NOCASE)
         AND statut = 'ACTIF'
         LIMIT 1
         "#
@@ -383,16 +398,36 @@ pub async fn create_licence(
     info!("🆕 CREATE_LICENCE called: {}", data.school_name);
     
     let mut data_upper = data;
-    data_upper.plan = capitalize_plan(&data_upper.plan);
-    
-    let offre_disponible = offre_exists(&pool, &data_upper.plan).await?;
+
+    // ✅ Priorité à `offre_id` (envoyé par le frontend, clé primaire fiable)
+    // pour résoudre le nom exact de l'offre — évite toute dépendance à une
+    // correspondance textuelle sur `plan` (fragile : casse, espaces...).
+    let offre_par_id = if let Some(offre_id) = data_upper.offre_id.clone() {
+        sqlx::query("SELECT nom FROM offres WHERE offre_id = ? AND statut = 'ACTIF'")
+            .bind(&offre_id)
+            .fetch_optional(&*pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|row| row.get::<String, _>("nom"))
+    } else {
+        None
+    };
+
+    let offre_disponible = if let Some(nom_offre) = offre_par_id {
+        data_upper.plan = nom_offre;
+        true
+    } else {
+        data_upper.plan = capitalize_plan(&data_upper.plan);
+        offre_exists(&pool, &data_upper.plan).await?
+    };
+
     if !offre_disponible {
         return Ok(json!({
             "success": false,
             "error": format!("Plan '{}' non disponible. Veuillez choisir un plan existant.", data_upper.plan)
         }));
     }
-    
+
     let service = LicenceService::new(
         pool.inner().clone(),
         key_manager.inner().clone(),
@@ -450,8 +485,8 @@ pub async fn create_licence(
 
     let duree = sqlx::query_scalar::<_, String>(
         r#"
-        SELECT duree FROM offres 
-        WHERE nom = ? OR code = ?
+        SELECT duree FROM offres
+        WHERE nom = ? COLLATE NOCASE OR code = ? COLLATE NOCASE
         LIMIT 1
         "#
     )

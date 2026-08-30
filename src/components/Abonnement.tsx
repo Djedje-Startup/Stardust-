@@ -81,6 +81,10 @@ interface StatCardProps {
 
 interface AbonnementsProps {
   onNotify: (message: string, type: 'green' | 'red' | 'amber' | 'blue') => void;
+  /// ✅ Rôle de l'utilisateur connecté — contrôle les actions visibles sur
+  /// chaque carte d'abonnement : le superadmin gère tout, l'admin ne fait
+  /// que consulter, le/la réceptionniste ne peut qu'encaisser & réactiver.
+  role: 'superadmin' | 'admin' | 'receptionniste';
 }
 
 interface Offre {
@@ -96,10 +100,20 @@ interface Offre {
 // montée de gamme ; la validation définitive est faite côté backend.
 function rangPlan(nom: string): number {
   const n = nom.trim().toLowerCase();
-  if (n === 'standard' || n === 'basic' || n === 'basique') return 0;
-  if (n === 'premium') return 1;
-  if (n === 'golden' || n === 'gold' || n === 'enterprise') return 2;
+  if (n.startsWith('standard') || n.startsWith('basic') || n.startsWith('basique')) return 0;
+  if (n.startsWith('premium')) return 1;
+  if (n.startsWith('golden') || n.startsWith('gold') || n.startsWith('enterprise')) return 2;
   return -1;
+}
+
+// ✅ Ordre des durées — sert à proposer, en plus des plans supérieurs, les
+// offres du MÊME plan mais avec un engagement plus long (ex: Golden Mensuel
+// -> Golden Trimestriel/Annuel). Avant ce correctif, seules les offres d'un
+// plan strictement supérieur étaient proposées : passer de "Golden Mensuel"
+// à "Golden Trimestriel" affichait "Aucune offre supérieure disponible."
+function rangDuree(duree: string): number {
+  const ordre = ['MENSUEL', 'TRIMESTRIEL', 'SEMESTRIEL', 'ANNUEL', 'A_VIE'];
+  return ordre.indexOf(duree);
 }
 
 // ================================================================
@@ -250,7 +264,9 @@ function StatCard({ label, value, unit = '', color, icon: Icon, trend }: StatCar
   );
 }
 
-function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement; onAction: (action: string, id: string) => void; }) {
+function SubscriptionCard({ subscription, onAction, role }: { subscription: Abonnement; onAction: (action: string, id: string) => void; role: 'superadmin' | 'admin' | 'receptionniste'; }) {
+  const canManage = role === 'superadmin';
+  const canReactivate = role === 'superadmin' || role === 'receptionniste';
   return (
     <div className="bg-[#0d1117] border border-[#21262d] flex flex-col transition-all duration-300 hover:-translate-y-0.5 hover:border-[#30363d] hover:shadow-[0_8px_20px_rgba(0,0,0,0.2)] animate-[cardAppear_0.3s_ease_forwards] opacity-0">
       <div className="p-4 border-b border-[#21262d] flex items-start justify-between">
@@ -342,7 +358,7 @@ function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement
             <span>Détails</span>
           </button>
           
-          {subscription.statut === 'ACTIF' && (
+          {canManage && subscription.statut === 'ACTIF' && (
             <>
               <button
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#f85149] hover:border-[#f85149] hover:text-white"
@@ -363,18 +379,18 @@ function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement
             </>
           )}
 
-          {(subscription.statut === 'ACTIF' || subscription.statut === 'SUSPENDU') && (
+          {canManage && (subscription.statut === 'ACTIF' || subscription.statut === 'SUSPENDU') && (
             <button
               className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#388bfd] hover:border-[#388bfd] hover:text-white"
               onClick={() => onAction('upgrade', subscription.abonnement_id)}
-              title="Monter de gamme"
+              title="Changer d'offre"
             >
               <FiTrendingUp size={14} />
-              <span>Monter de gamme</span>
+              <span>Changer d'offre</span>
             </button>
           )}
 
-          {(subscription.statut === 'SUSPENDU' || subscription.statut === 'EXPIRE') && (
+          {canReactivate && (subscription.statut === 'SUSPENDU' || subscription.statut === 'EXPIRE') && (
             <button
               className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#39d353] hover:border-[#39d353] hover:text-black"
               onClick={() => onAction('reactivate', subscription.abonnement_id)}
@@ -384,9 +400,9 @@ function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement
               <span>Encaisser &amp; réactiver</span>
             </button>
           )}
-          
-          {subscription.statut === 'EN_ATTENTE_PAIEMENT' && (
-            <button 
+
+          {canManage && subscription.statut === 'EN_ATTENTE_PAIEMENT' && (
+            <button
               className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#e3b341] hover:border-[#e3b341] hover:text-black"
               onClick={() => onAction('remind', subscription.abonnement_id)}
               title="Envoyer un rappel"
@@ -395,22 +411,26 @@ function SubscriptionCard({ subscription, onAction }: { subscription: Abonnement
               <span>Relancer</span>
             </button>
           )}
-          
-          <button 
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#388bfd] hover:border-[#388bfd] hover:text-white"
-            onClick={() => onAction('edit', subscription.abonnement_id)}
-            title="Modifier"
-          >
-            <FiEdit2 size={14} />
-          </button>
-          
-          <button 
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#f85149] hover:border-[#f85149] hover:text-white"
-            onClick={() => onAction('delete', subscription.abonnement_id)}
-            title="Supprimer"
-          >
-            <FiTrash2 size={14} />
-          </button>
+
+          {canManage && (
+            <>
+              <button
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#388bfd] hover:border-[#388bfd] hover:text-white"
+                onClick={() => onAction('edit', subscription.abonnement_id)}
+                title="Modifier"
+              >
+                <FiEdit2 size={14} />
+              </button>
+
+              <button
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#f85149] hover:border-[#f85149] hover:text-white"
+                onClick={() => onAction('delete', subscription.abonnement_id)}
+                title="Supprimer"
+              >
+                <FiTrash2 size={14} />
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -537,9 +557,18 @@ function UpgradeModal({ subscription, onClose, onSuccess, onNotify }: {
       try {
         const result = await invoke<{ success: boolean; data: Offre[] }>('get_all_offres', { actifSeulement: true });
         if (result.success) {
-          const superieures = result.data.filter(o => rangPlan(o.nom) > rangPlan(subscription.plan));
-          setOffres(superieures);
-          if (superieures.length > 0) setSelected(superieures[0].offre_id);
+          const rangPlanActuel = rangPlan(subscription.plan);
+          const rangDureeActuelle = rangDuree(subscription.duree);
+          // ✅ Une offre est proposée si elle est d'un plan supérieur (quelle
+          // que soit la durée), OU du même plan avec un engagement plus long.
+          const disponibles = result.data.filter(o => {
+            const rp = rangPlan(o.nom);
+            if (rp > rangPlanActuel) return true;
+            if (rp === rangPlanActuel && rangDuree(o.duree) > rangDureeActuelle) return true;
+            return false;
+          });
+          setOffres(disponibles);
+          if (disponibles.length > 0) setSelected(disponibles[0].offre_id);
         }
       } catch (error) {
         onNotify(`Erreur chargement des offres: ${error}`, 'red');
@@ -577,15 +606,15 @@ function UpgradeModal({ subscription, onClose, onSuccess, onNotify }: {
   return (
     <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={onClose}>
       <div className="bg-[#0d1117] border border-[#21262d] w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
-        <h3 className="text-base font-semibold mb-1 text-[#e6edf3]">Monter de gamme</h3>
+        <h3 className="text-base font-semibold mb-1 text-[#e6edf3]">Changer d'offre</h3>
         <p className="text-[13px] text-[#8b949e] mb-4">
-          {subscription.nom_etablissement} — plan actuel : <strong className="text-[#e6edf3]">{subscription.plan}</strong>
+          {subscription.nom_etablissement} — offre actuelle : <strong className="text-[#e6edf3]">{subscription.plan} ({getDureeLabel(subscription.duree)})</strong>
         </p>
 
         {loadingOffres ? (
           <p className="text-[13px] text-[#8b949e] mb-4">Chargement des offres...</p>
         ) : offres.length === 0 ? (
-          <p className="text-[13px] text-[#8b949e] mb-4">Aucune offre supérieure disponible.</p>
+          <p className="text-[13px] text-[#8b949e] mb-4">Aucun plan supérieur ni engagement plus long disponible pour cette offre.</p>
         ) : (
           <select
             value={selected}
@@ -621,7 +650,8 @@ function UpgradeModal({ subscription, onClose, onSuccess, onNotify }: {
 // COMPOSANT PRINCIPAL
 // ================================================================
 
-export default function Abonnements({ onNotify }: AbonnementsProps) {
+export default function Abonnements({ onNotify, role }: AbonnementsProps) {
+  const canManage = role === 'superadmin';
   const [loading, setLoading] = useState(true);
   const [subscriptions, setSubscriptions] = useState<Abonnement[]>([]);
   const [stats, setStats] = useState<AbonnementStats | null>(null);
@@ -802,12 +832,14 @@ export default function Abonnements({ onNotify }: AbonnementsProps) {
           >
             <FiRefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Synchroniser
           </button>
-          <button 
-            className="inline-flex items-center gap-2 px-4 py-2 text-[13px] font-medium cursor-pointer transition-all duration-200 border border-transparent bg-[#388bfd] text-white border-[#388bfd] hover:bg-[#58a6ff] hover:border-[#58a6ff] hover:-translate-y-0.5 hover:shadow-[0_4px_12px_rgba(56,139,253,0.3)]" 
-            onClick={handleNewSubscription}
-          >
-            <FiPlus size={14} /> Nouvel abonnement
-          </button>
+          {canManage && (
+            <button
+              className="inline-flex items-center gap-2 px-4 py-2 text-[13px] font-medium cursor-pointer transition-all duration-200 border border-transparent bg-[#388bfd] text-white border-[#388bfd] hover:bg-[#58a6ff] hover:border-[#58a6ff] hover:-translate-y-0.5 hover:shadow-[0_4px_12px_rgba(56,139,253,0.3)]"
+              onClick={handleNewSubscription}
+            >
+              <FiPlus size={14} /> Nouvel abonnement
+            </button>
+          )}
           <button 
             className="inline-flex items-center gap-2 px-4 py-2 text-[13px] font-medium cursor-pointer transition-all duration-200 border border-transparent bg-transparent border-[#21262d] text-[#8b949e] hover:border-[#30363d] hover:text-[#e6edf3] hover:-translate-y-0.5" 
             onClick={handleExport}
@@ -900,6 +932,7 @@ export default function Abonnements({ onNotify }: AbonnementsProps) {
             key={sub.abonnement_id}
             subscription={sub}
             onAction={handleAction}
+            role={role}
           />
         ))}
       </div>
