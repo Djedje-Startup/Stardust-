@@ -5,7 +5,7 @@
 import { useState, useEffect } from 'react';
 import {
   FiUserPlus, FiLock, FiUnlock, FiRefreshCw as FiReset, FiShield,
-  FiUsers, FiMail, FiClock, FiX, FiCopy, FiCheck, FiKey
+  FiUsers, FiMail, FiClock, FiX, FiCopy, FiCheck, FiKey, FiCloud, FiAlertTriangle
 } from 'react-icons/fi';
 import { invoke } from '@tauri-apps/api/core';
 import type { AuthUser } from '../interfaces/Connexion';
@@ -177,6 +177,39 @@ export default function AdminPanel({ currentUser, onNotify }: AdminPanelProps) {
   const [showCreate, setShowCreate] = useState(false);
   const [tempPasswordInfo, setTempPasswordInfo] = useState<{ email: string; password: string } | null>(null);
   const [busyUserId, setBusyUserId] = useState<number | null>(null);
+  const [rattrapageRunning, setRattrapageRunning] = useState(false);
+  const [rattrapageStats, setRattrapageStats] = useState<{
+    examinees: number; creees: number; deja_existantes: number; ignorees: number; erreurs: number;
+  } | null>(null);
+
+  // ✅ Certaines licences créées avant/pendant un incident (ex: établissement
+  // en doublon côté Djedje) ont un abonnement local mais rien côté Djedje —
+  // ce bouton relance `rattraper_abonnements_manquants`, qui est idempotent
+  // et sans effet sur ce qui est déjà synchronisé.
+  const runRattrapage = async () => {
+    setRattrapageRunning(true);
+    try {
+      const result = await invoke<{ success: boolean; error?: string; stats?: typeof rattrapageStats }>(
+        'rattraper_abonnements_manquants'
+      );
+      if (result.success && result.stats) {
+        setRattrapageStats(result.stats);
+        if (result.stats.erreurs > 0) {
+          onNotify(`Rattrapage terminé avec ${result.stats.erreurs} erreur(s) — voir le détail ci-dessous`, 'amber');
+        } else if (result.stats.creees > 0) {
+          onNotify(`${result.stats.creees} abonnement(s) synchronisé(s) avec Djedje`, 'green');
+        } else {
+          onNotify('Rien à synchroniser — tout est déjà à jour côté Djedje', 'blue');
+        }
+      } else {
+        onNotify(result.error || 'Échec du rattrapage', 'red');
+      }
+    } catch (error) {
+      onNotify(`Erreur: ${error}`, 'red');
+    } finally {
+      setRattrapageRunning(false);
+    }
+  };
 
   const loadUsers = async () => {
     setLoading(true);
@@ -277,6 +310,46 @@ export default function AdminPanel({ currentUser, onNotify }: AdminPanelProps) {
         >
           <FiUserPlus size={14} /> Nouvel utilisateur
         </button>
+      </div>
+
+      {/* Synchronisation Djedje */}
+      <div className="bg-[#0d1117] border border-[#21262d] p-4 mb-6">
+        <div className="flex items-center justify-between flex-wrap gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-8 h-8 bg-[rgba(227,179,65,0.08)] border border-[rgba(227,179,65,0.25)] flex items-center justify-center text-[#e3b341] flex-shrink-0">
+              <FiCloud size={16} />
+            </div>
+            <div>
+              <div className="text-[13px] font-semibold text-[#e6edf3]">Synchronisation des abonnements Djedje</div>
+              <p className="text-[11px] text-[#484f58] mt-0.5 max-w-md">
+                Recrée côté Djedje les abonnements manquants pour des licences déjà actives localement
+                (ex : échec de synchronisation lors de la création, établissement en doublon). Sans effet sur ce qui est déjà à jour.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={runRattrapage}
+            disabled={rattrapageRunning}
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium cursor-pointer border border-[#21262d] text-[#e6edf3] hover:border-[#e3b341] hover:text-[#e3b341] disabled:opacity-50 flex-shrink-0"
+          >
+            <FiReset size={13} className={rattrapageRunning ? 'animate-spin' : ''} />
+            {rattrapageRunning ? 'Synchronisation...' : 'Rattraper les abonnements manquants'}
+          </button>
+        </div>
+
+        {rattrapageStats && (
+          <div className="flex flex-wrap gap-4 mt-4 pt-4 border-t border-[#161b22] text-[12px]">
+            <span className="text-[#8b949e]">Examinées: <strong className="text-[#e6edf3]">{rattrapageStats.examinees}</strong></span>
+            <span className="text-[#39d353]">Créées: <strong>{rattrapageStats.creees}</strong></span>
+            <span className="text-[#8b949e]">Déjà à jour: <strong className="text-[#e6edf3]">{rattrapageStats.deja_existantes}</strong></span>
+            <span className="text-[#484f58]">Ignorées: <strong>{rattrapageStats.ignorees}</strong></span>
+            {rattrapageStats.erreurs > 0 && (
+              <span className="text-[#f85149] flex items-center gap-1">
+                <FiAlertTriangle size={12} /> Erreurs: <strong>{rattrapageStats.erreurs}</strong> — voir les logs de l'application pour le détail
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {loading ? (

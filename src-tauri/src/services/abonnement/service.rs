@@ -590,7 +590,28 @@ impl AbonnementService {
         .bind(&encrypted_etab.statut)
         .bind(&encrypted_etab.date_creation)
         .execute(&mut *tx)
-        .await?;
+        .await
+        // ⚠️ `ON CONFLICT (id_etablissement)` ne couvre QUE ce conflit-là. Le
+        // schéma Djedje impose aussi `nom_bidx`/`email_bidx` UNIQUE (voir le
+        // commentaire plus haut) : si un AUTRE établissement (id différent)
+        // porte déjà le même nom ou le même email, l'INSERT échoue quand
+        // même — silencieusement avant ce correctif (l'erreur brute Postgres
+        // remontait jusqu'au log, jamais jusqu'à l'utilisateur, qui voyait
+        // "licence créée avec succès" alors que l'abonnement n'avait jamais
+        // atteint Djedje). On transforme cette erreur précise en message
+        // clair, propagé jusqu'à la réponse de `create_licence`.
+        .map_err(|e| {
+            if let sqlx::Error::Database(db_err) = &e {
+                if db_err.code().as_deref() == Some("23505") {
+                    let constraint = db_err.constraint().unwrap_or("inconnue");
+                    return anyhow::anyhow!(
+                        "Un autre établissement existe déjà côté Djedje avec le même nom ou le même email (contrainte '{}'). Utilisez un nom/email différent, ou vérifiez qu'il ne s'agit pas d'un doublon.",
+                        constraint
+                    );
+                }
+            }
+            anyhow::Error::from(e)
+        })?;
 
         // ✅ Garantit que la ligne `licences` référencée par la FK existe,
         // SANS modifier une ligne déjà créée par Djedje (DO NOTHING).

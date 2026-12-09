@@ -1,7 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useLayoutEffect, useCallback } from 'react';
+import type { ElementType } from 'react';
 import {
   FiKey, FiCreditCard, FiSettings, FiLogOut, FiBell, FiSearch,
-  FiMenu, FiUser, FiChevronLeft, FiChevronRight, FiUsers, FiTag,
+  FiMenu, FiChevronLeft, FiChevronRight, FiUsers, FiTag,
   FiHome, FiDollarSign
 } from 'react-icons/fi';
 import KeysPage          from '../components/CleActvation';
@@ -16,7 +17,7 @@ import type { AuthUser } from './Connexion';
 
 interface NavItem {
   id: string;
-  icon: React.ElementType;
+  icon: ElementType;
   label: string;
   badge?: string;
   badgeColor?: 'green' | 'amber' | 'red';
@@ -51,16 +52,55 @@ const ROLE_LABELS: Record<AuthUser['role'], string> = {
   receptionniste: 'Réceptionniste',
 };
 
+// Police sans-serif avec repli système : plus jamais de serif si DM Sans ne charge pas.
+const FONT = "'DM Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif";
+
+// ✨ Stardust = « poussière d'étoile » : le fond de l'onglet actif est un
+// ciel étoilé, comme le plafond d'une Rolls-Royce (Starlight Headliner).
+// Positions en % pour s'adapter à la largeur (barre étendue ou réduite).
+const STARS: { x: number; y: number; s: number; d: number; t: number }[] = [
+  { x: 6,  y: 30, s: 1.5, d: 3.2, t: 0 },
+  { x: 12, y: 70, s: 1,   d: 2.6, t: 0.8 },
+  { x: 19, y: 18, s: 1,   d: 3.8, t: 1.5 },
+  { x: 27, y: 62, s: 2,   d: 4.2, t: 0.3 },
+  { x: 34, y: 34, s: 1,   d: 2.9, t: 2.1 },
+  { x: 42, y: 80, s: 1.5, d: 3.5, t: 1.1 },
+  { x: 49, y: 14, s: 1,   d: 3.1, t: 0.5 },
+  { x: 56, y: 56, s: 1.5, d: 4.4, t: 1.8 },
+  { x: 63, y: 26, s: 2,   d: 3.6, t: 2.6 },
+  { x: 70, y: 72, s: 1,   d: 2.7, t: 0.2 },
+  { x: 77, y: 40, s: 1.5, d: 3.9, t: 1.3 },
+  { x: 84, y: 16, s: 1,   d: 3.3, t: 2.4 },
+  { x: 90, y: 64, s: 2,   d: 4.1, t: 0.9 },
+  { x: 95, y: 36, s: 1,   d: 2.8, t: 1.7 },
+  { x: 38, y: 50, s: 1,   d: 3.4, t: 2.9 },
+  { x: 74, y: 88, s: 1,   d: 3.0, t: 0.6 },
+];
+
+const navBtn = (active: boolean, collapsed: boolean) =>
+  `group relative z-[1] mb-1 flex w-full cursor-pointer items-center gap-3 whitespace-nowrap rounded-[10px] border-none py-2.5 text-left text-[13.5px] font-medium transition-colors duration-300 ${
+    collapsed ? 'justify-center px-0' : 'px-3'
+  } ${active ? 'bg-transparent text-white' : 'bg-transparent text-[#52525B] hover:bg-[#F4F4F5] hover:text-[#111]'}`;
+
+const sectionLabel = (collapsed: boolean) =>
+  `mb-2 whitespace-nowrap text-[10px] font-semibold uppercase tracking-[0.16em] text-[#A1A1AA] ${collapsed ? 'px-0 text-center' : 'px-3'}`;
+
 export default function Accueil({ user, onLogout }: AccueilProps) {
   const allowedPages = PAGES_BY_ROLE[user.role];
-  const [currentPage, setCurrentPage] = useState<string>('dashboard');  // ✅ Changé: dashboard par défaut
+  const [currentPage, setCurrentPage] = useState<string>('dashboard');
   const [navOpen, setNavOpen] = useState<boolean>(false);
   const [navCollapsed, setNavCollapsed] = useState<boolean>(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [isMobile, setIsMobile] = useState<boolean>(window.innerWidth <= 768);
   const [profileOpen, setProfileOpen] = useState<boolean>(false);
-  
+
   const userBtnRef = useRef<HTMLButtonElement>(null);
+
+  // ✨ Pastille d'onglet actif : un seul élément noir étoilé qui glisse d'un onglet à l'autre
+  const navRef = useRef<HTMLElement>(null);
+  const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [pill, setPill] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [pillReady, setPillReady] = useState<boolean>(false); // évite l'animation au tout premier affichage
 
   useEffect(() => {
     const handleResize = () => {
@@ -145,124 +185,207 @@ export default function Accueil({ user, onLogout }: AccueilProps) {
     }
   };
 
+  const slim = navCollapsed && !isMobile; // barre latérale réduite (icônes seules)
+
+  // Mesure la position de l'onglet actif (relative à la barre latérale)
+  const measure = useCallback(() => {
+    const el = itemRefs.current[currentPage];
+    if (!el) { setPill(null); return; }
+    setPill({ x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight });
+  }, [currentPage]);
+
+  useLayoutEffect(() => {
+    measure();
+    const id = requestAnimationFrame(() => setPillReady(true));
+    return () => cancelAnimationFrame(id);
+  }, [measure, slim, isMobile, user.role]);
+
+  // Suit les changements de largeur de la barre (réduction / extension)
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measure());
+    ro.observe(nav);
+    return () => ro.disconnect();
+  }, [measure]);
+
   return (
-    <div className="min-h-screen flex bg-[#090c10] text-[#e6edf3] text-sm leading-relaxed antialiased font-['DM_Sans']">
+    <div className="flex h-screen overflow-hidden bg-[#F4F4F1] text-sm leading-relaxed text-[#111] antialiased" style={{ fontFamily: FONT }}>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&family=DM+Mono:wght@300;400;500&display=swap');
-        
-        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&display=swap');
+
+        button, input, select, textarea { font-family: inherit; }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
         ::-webkit-scrollbar-track { background: transparent; }
-        ::-webkit-scrollbar-thumb { background: #30363d; }
-        ::-webkit-scrollbar-thumb:hover { background: #484f58; }
-        
+        ::-webkit-scrollbar-thumb { background: #D4D4D8; border-radius: 8px; }
+        ::-webkit-scrollbar-thumb:hover { background: #A1A1AA; }
+
         @keyframes fadeIn {
           from { opacity: 0; }
           to { opacity: 1; }
+        }
+        /* Scintillement des étoiles de l'onglet actif */
+        @keyframes sdTwinkle {
+          0%, 100% { opacity: 0.12; transform: scale(0.7); }
+          50%      { opacity: 1;    transform: scale(1.3); }
+        }
+        /* Entrée fluide de la page à chaque changement d'onglet */
+        @keyframes sdPage {
+          from { opacity: 0; transform: translateY(16px) scale(0.995); }
+          to   { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        @keyframes sdTitle {
+          from { opacity: 0; transform: translateY(8px); }
+          to   { opacity: 1; transform: translateY(0); }
+        }
+        .sd-page  { animation: sdPage 0.55s cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .sd-title { animation: sdTitle 0.45s cubic-bezier(0.22, 1, 0.36, 1) both; }
+        @media (prefers-reduced-motion: reduce) {
+          .sd-page, .sd-title, .sd-star { animation: none !important; }
+          .sd-pill { transition: none !important; }
         }
       `}</style>
 
       {/* Overlay mobile */}
       {isMobile && (
-        <div 
-          className={`fixed inset-0 bg-black/50 backdrop-blur-sm z-[99] animate-[fadeIn_0.2s_ease] ${navOpen ? 'block' : 'hidden'}`}
-          onClick={() => setNavOpen(false)} 
+        <div
+          className={`fixed inset-0 z-[99] bg-black/30 animate-[fadeIn_0.2s_ease] ${navOpen ? 'block' : 'hidden'}`}
+          onClick={() => setNavOpen(false)}
           aria-hidden="true"
         />
       )}
 
       {/* Navigation latérale */}
-      <nav className={`fixed top-0 left-0 bottom-0 z-[100] flex flex-col overflow-y-auto overflow-x-hidden transition-all duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] bg-[#0d1117] border-r border-[#21262d] ${navOpen ? 'translate-x-0' : isMobile ? '-translate-x-full' : 'translate-x-0'} ${navCollapsed && !isMobile ? 'w-[80px]' : 'w-[280px]'}`}>
-        <div className="relative border-b border-[#21262d]">
-          <div className={`flex items-center gap-3 min-h-[72px] ${navCollapsed && !isMobile ? 'justify-center px-0 py-5' : 'p-5'}`}>
-            <img src="/stardustlogo.png" alt="Stardust Logo" className="w-9 h-9 object-contain transition-transform duration-200 hover:scale-105" />
-            {(!navCollapsed || isMobile) && (
-              <span className="font-semibold text-lg tracking-tight text-white whitespace-nowrap">Stardust</span>
-            )}
+      <nav
+        ref={navRef}
+        className={`fixed bottom-0 left-0 top-0 z-[100] flex flex-col overflow-y-auto overflow-x-hidden border-r border-[#E7E7E4] bg-white transition-all duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] ${
+          navOpen ? 'translate-x-0' : isMobile ? '-translate-x-full' : 'translate-x-0'
+        } ${slim ? 'w-[76px]' : 'w-[264px]'}`}
+      >
+        {/* ✨ Pastille noire étoilée : glisse d'un onglet à l'autre avec un léger rebond */}
+        {pill && (
+          <span
+            aria-hidden="true"
+            className={`sd-pill pointer-events-none absolute left-0 top-0 z-0 overflow-hidden rounded-[10px] ${
+              pillReady ? 'transition-transform duration-[650ms] ease-[cubic-bezier(0.34,1.25,0.64,1)]' : ''
+            }`}
+            style={{
+              width: pill.w,
+              height: pill.h,
+              transform: `translate(${pill.x}px, ${pill.y}px)`,
+              background: 'linear-gradient(180deg, #181818 0%, #0A0A0A 100%)',
+            }}
+          >
+            {STARS.map((st, i) => (
+              <span
+                key={i}
+                className="sd-star absolute rounded-full bg-white"
+                style={{
+                  left: `${st.x}%`,
+                  top: `${st.y}%`,
+                  width: st.s,
+                  height: st.s,
+                  boxShadow: st.s >= 2 ? '0 0 4px 1px rgba(255,255,255,0.7)' : undefined,
+                  animation: `sdTwinkle ${st.d}s ease-in-out ${st.t}s infinite`,
+                }}
+              />
+            ))}
+          </span>
+        )}
+
+        <div className="relative">
+          <div className={`flex min-h-[64px] items-center gap-3 ${slim ? 'justify-center px-0 py-4' : 'px-5 py-4'}`}>
+            <img src="/stardustlogo.png" alt="Stardust Logo" className="h-8 w-8 object-contain" />
+            {!slim && <span className="whitespace-nowrap text-[17px] font-semibold tracking-[-0.02em]">Stardust</span>}
           </div>
-          
+
           {!isMobile && (
-            <button 
-              className={`absolute right-[-12px] top-1/2 -translate-y-1/2 w-6 h-6 bg-[#1c2330] border border-[#21262d] flex items-center justify-center text-[#8b949e] cursor-pointer transition-all duration-200 z-10 hover:bg-[#388bfd] hover:border-[#388bfd] hover:text-white ${navCollapsed ? 'rotate-180' : ''}`}
+            <button
+              className="absolute right-[-12px] top-1/2 z-10 flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-[#E7E7E4] bg-white text-[#71717A] transition-all duration-200 hover:border-[#111] hover:bg-[#111] hover:text-white"
               onClick={toggleNavCollapse}
               title={navCollapsed ? 'Développer' : 'Réduire'}
               type="button"
             >
-              {navCollapsed ? <FiChevronRight size={18} /> : <FiChevronLeft size={18} />}
+              {navCollapsed ? <FiChevronRight size={14} /> : <FiChevronLeft size={14} />}
             </button>
           )}
         </div>
 
-        <div className={`${navCollapsed && !isMobile ? 'px-1 py-4' : 'px-3 py-4'}`}>
-          <div className={`text-[10px] font-semibold tracking-[1.2px] uppercase text-[#484f58] mb-2 whitespace-nowrap ${navCollapsed && !isMobile ? 'text-center px-0' : 'px-2'}`}>
-            {(!navCollapsed || isMobile) ? 'Menu' : '···'}
-          </div>
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              className={`group relative flex items-center gap-3 px-3 py-2.5 text-[#8b949e] cursor-pointer text-[13.5px] transition-all duration-200 border-none bg-transparent w-full text-left mb-0.5 whitespace-nowrap hover:text-[#e6edf3] hover:bg-[#161b22] ${currentPage === item.id ? '!text-[#e6edf3] !bg-[#1c2330]' : ''} ${navCollapsed && !isMobile ? 'justify-center px-0' : ''}`}
-              onClick={() => navigateTo(item.id)}
-              type="button"
-              title={navCollapsed && !isMobile ? item.label : undefined}
-            >
-              {currentPage === item.id && (
-                <div className="absolute left-0 top-0 bottom-0 w-0.5 bg-[#388bfd]" />
-              )}
-              <item.icon size={18} className="flex-shrink-0" />
-              {(!navCollapsed || isMobile) && (
-                <>
-                  <span className="flex-1 text-left">{item.label}</span>
-                  {item.badge && (
-                    <span className={`text-white text-[10px] font-semibold py-0.5 px-1.5 min-w-[20px] text-center ${
-                      item.badgeColor === 'green' ? 'bg-[#39d353]' : item.badgeColor === 'amber' ? 'bg-[#e3b341]' : 'bg-[#f85149]'
-                    }`}>
-                      {item.badge}
-                    </span>
-                  )}
-                </>
-              )}
-              {navCollapsed && !isMobile && item.badge && (
-                <span className="absolute top-0.5 right-0.5 bg-[#f85149] text-white text-[8px] font-semibold py-0.5 px-1 min-w-4 text-center">
-                  {item.badge}
-                </span>
-              )}
-            </button>
-          ))}
+        <div className={`border-t border-[#E7E7E4] ${slim ? 'px-2 py-4' : 'px-3 py-4'}`}>
+          <div className={sectionLabel(slim)}>{slim ? '···' : 'Menu'}</div>
+          {navItems.map((item) => {
+            const active = currentPage === item.id;
+            return (
+              <button
+                key={item.id}
+                ref={(el) => { itemRefs.current[item.id] = el; }}
+                className={navBtn(active, slim)}
+                onClick={() => navigateTo(item.id)}
+                type="button"
+                title={slim ? item.label : undefined}
+              >
+                <item.icon
+                  size={18}
+                  className={`shrink-0 transition-transform duration-300 ${active ? 'scale-110' : 'group-hover:scale-105'}`}
+                />
+                {!slim && (
+                  <>
+                    <span className="flex-1 text-left">{item.label}</span>
+                    {item.badge && (
+                      <span
+                        className={`min-w-[22px] rounded-full border px-1.5 py-0.5 text-center text-[10px] font-semibold transition-colors duration-300 ${
+                          active ? 'border-[#3A3A3A] bg-[#222] text-white' : 'border-[#E7E7E4] bg-[#F4F4F5] text-[#52525B]'
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </>
+                )}
+                {slim && item.badge && (
+                  <span className={`absolute right-1.5 top-1.5 h-2 w-2 rounded-full border-2 transition-colors duration-300 ${active ? 'border-[#111] bg-white' : 'border-white bg-[#111]'}`} />
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {user.role === 'superadmin' && (
-          <div className={`mt-auto ${navCollapsed && !isMobile ? 'px-1 py-4' : 'px-3 py-4'}`}>
-            <div className={`text-[10px] font-semibold tracking-[1.2px] uppercase text-[#484f58] mb-2 whitespace-nowrap ${navCollapsed && !isMobile ? 'text-center px-0' : 'px-2'}`}>
-              {(!navCollapsed || isMobile) ? 'Système' : '···'}
-            </div>
+          <div className={`mt-auto ${slim ? 'px-2 py-4' : 'px-3 py-4'}`}>
+            <div className={sectionLabel(slim)}>{slim ? '···' : 'Système'}</div>
             <button
-              className={`group relative flex items-center gap-3 px-3 py-2.5 text-[#8b949e] cursor-pointer text-[13.5px] transition-all duration-200 border-none bg-transparent w-full text-left mb-0.5 whitespace-nowrap hover:text-[#e6edf3] hover:bg-[#161b22] ${currentPage === 'settings' ? '!text-[#e6edf3] !bg-[#1c2330]' : ''} ${navCollapsed && !isMobile ? 'justify-center px-0' : ''}`}
+              ref={(el) => { itemRefs.current['settings'] = el; }}
+              className={navBtn(currentPage === 'settings', slim)}
               onClick={() => navigateTo('settings')}
               type="button"
-              title={navCollapsed && !isMobile ? 'Administration' : undefined}
+              title={slim ? 'Administration' : undefined}
             >
-              {currentPage === 'settings' && (
-                <div className="absolute left-0 top-0 bottom-0 w-0.5 bg-[#388bfd]" />
-              )}
-              <FiSettings size={18} className="flex-shrink-0" />
-              {(!navCollapsed || isMobile) && (
-                <span className="flex-1 text-left">Administration</span>
-              )}
+              <FiSettings
+                size={18}
+                className={`shrink-0 transition-transform duration-300 ${currentPage === 'settings' ? 'scale-110 rotate-45' : 'group-hover:rotate-45'}`}
+              />
+              {!slim && <span className="flex-1 text-left">Administration</span>}
             </button>
           </div>
         )}
 
-        <div className={`border-t border-[#21262d] ${navCollapsed && !isMobile ? 'p-4' : 'p-4'} ${user.role !== 'superadmin' ? 'mt-auto' : ''}`}>
-          <button className={`flex items-center gap-3 px-3 py-2 cursor-pointer border-none bg-transparent w-full transition-all duration-200 hover:bg-[#161b22] ${navCollapsed && !isMobile ? 'justify-center px-0' : ''}`} type="button" onClick={handleLogout}>
-            <div className="w-9 h-9 bg-[#388bfd] flex items-center justify-center text-white">
-              <FiUser size={16} />
-            </div>
-            {(!navCollapsed || isMobile) && (
+        <div className={`border-t border-[#E7E7E4] p-3 ${user.role !== 'superadmin' ? 'mt-auto' : ''}`}>
+          <button
+            className={`group flex w-full cursor-pointer items-center gap-3 rounded-[10px] border border-[#E7E7E4] bg-white p-2 transition-colors duration-200 hover:border-[#CFCFCA] ${slim ? 'justify-center' : ''}`}
+            type="button"
+            onClick={handleLogout}
+            title={slim ? 'Se déconnecter' : undefined}
+          >
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#111] text-[13px] font-semibold text-white">
+              {user.name.charAt(0).toUpperCase()}
+            </span>
+            {!slim && (
               <>
-                <div className="flex-1 min-w-0 text-left">
-                  <div className="text-[13px] font-semibold text-[#e6edf3] truncate">{user.name}</div>
-                  <div className="text-[11px] text-[#484f58]">{ROLE_LABELS[user.role]}</div>
-                </div>
-                <FiLogOut size={16} className="text-[#484f58] transition-transform duration-200 group-hover:text-[#f85149] group-hover:translate-x-1" />
+                <span className="min-w-0 flex-1 text-left">
+                  <span className="block truncate text-[13px] font-semibold text-[#111]">{user.name}</span>
+                  <span className="block text-[11px] text-[#71717A]">{ROLE_LABELS[user.role]}</span>
+                </span>
+                <FiLogOut size={16} className="text-[#A1A1AA] transition-all duration-200 group-hover:translate-x-0.5 group-hover:text-[#111]" />
               </>
             )}
           </button>
@@ -270,57 +393,67 @@ export default function Accueil({ user, onLogout }: AccueilProps) {
       </nav>
 
       {/* Contenu principal */}
-      <main className={`flex-1 min-h-screen flex flex-col bg-[#090c10] transition-all duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] ${navCollapsed && !isMobile ? 'ml-[80px]' : isMobile ? 'ml-0' : 'ml-[280px]'}`}>
+      <main
+        className={`flex h-screen min-w-0 flex-1 flex-col overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] ${
+          slim ? 'ml-[76px]' : isMobile ? 'ml-0' : 'ml-[264px]'
+        }`}
+      >
         {/* Barre supérieure */}
-        <header className="h-16 border-b border-[#21262d] flex items-center px-7 gap-5 bg-[rgba(13,17,23,0.95)] backdrop-blur-sm sticky top-0 z-50">
-          <button 
-            className={`${isMobile ? 'flex' : 'flex'} w-[38px] h-[38px] bg-[#161b22] border border-[#21262d] items-center justify-center cursor-pointer text-[#8b949e] transition-all duration-200 hover:text-[#e6edf3] hover:border-[#30363d] ${isMobile ? '' : 'hover:rotate-90'}`}
-            onClick={() => isMobile ? setNavOpen(!navOpen) : toggleNavCollapse()}
+        <header className="z-50 flex h-16 shrink-0 items-center gap-3 border-b border-[#E7E7E4] bg-[#F4F4F1] px-4 sm:gap-4 sm:px-8">
+          <button
+            className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-[10px] border border-[#E7E7E4] bg-white text-[#52525B] transition-all duration-200 hover:border-[#CFCFCA] hover:text-[#111]"
+            onClick={() => (isMobile ? setNavOpen(!navOpen) : toggleNavCollapse())}
             type="button"
             aria-label="Menu"
           >
-            <FiMenu size={20} />
+            <FiMenu size={18} />
           </button>
-          
-          <h1 className="text-base font-medium tracking-tight text-[#e6edf3] flex-1">
-            {pageTitles[currentPage] || 'Stardust'}
-          </h1>
-          
-          <div className="hidden md:flex items-center gap-2.5 bg-[#161b22] border border-[#21262d] px-4 py-2 w-[280px] transition-all duration-200 focus-within:border-[#388bfd] focus-within:shadow-[0_0_0_3px_rgba(56,139,253,0.1)] focus-within:w-[320px]">
-            <FiSearch size={16} className="text-[#484f58]" />
-            <input 
-              type="text" 
-              placeholder="Recherche globale..." 
+
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden text-[14px]">
+            <span className="hidden text-[#A1A1AA] sm:inline">Stardust</span>
+            <span className="hidden text-[#D4D4D8] sm:inline">/</span>
+            <h1 key={currentPage} className="sd-title truncate font-semibold tracking-[-0.01em] text-[#111]">{pageTitles[currentPage] || 'Stardust'}</h1>
+          </div>
+
+          <div className="hidden w-[260px] items-center gap-2.5 rounded-[10px] border border-[#E7E7E4] bg-white px-3.5 py-2 transition-all duration-200 focus-within:w-[320px] focus-within:border-[#111] md:flex">
+            <FiSearch size={15} className="text-[#A1A1AA]" />
+            <input
+              type="text"
+              placeholder="Recherche globale..."
               aria-label="Recherche globale"
-              className="bg-transparent border-none outline-none text-[#e6edf3] font-['DM_Sans'] text-[13px] w-full placeholder:text-[#484f58]"
+              className="w-full border-none bg-transparent text-[13px] text-[#111] outline-none placeholder:text-[#A1A1AA]"
             />
           </div>
-          
-          <button 
-            className="relative w-[38px] h-[38px] bg-[#161b22] border border-[#21262d] flex items-center justify-center cursor-pointer text-[#8b949e] transition-all duration-200 hover:text-[#e6edf3] hover:border-[#30363d] hover:-translate-y-px"
+
+          <button
+            className="relative flex h-9 w-9 cursor-pointer items-center justify-center rounded-[10px] border border-[#E7E7E4] bg-white text-[#52525B] transition-all duration-200 hover:border-[#CFCFCA] hover:text-[#111]"
             onClick={() => showNotification('Aucune nouvelle notification', 'blue')}
             type="button"
             aria-label="Notifications"
           >
-            <FiBell size={18} />
-            <span className="absolute top-2 right-2 w-2 h-2 bg-[#f85149] border-2 border-[#0d1117]" />
+            <FiBell size={17} />
+            <span className="absolute right-2 top-2 h-2 w-2 rounded-full border-2 border-white bg-[#111]" />
           </button>
-          
+
           <button
             ref={userBtnRef}
-            className={`w-[38px] h-[38px] bg-[#388bfd] border border-[#21262d] flex items-center justify-center cursor-pointer text-white transition-all duration-200 hover:brightness-110 ${profileOpen ? 'ring-2 ring-[#388bfd] ring-offset-2 ring-offset-[#090c10]' : ''}`}
+            className={`flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-[#111] text-[13px] font-semibold text-white transition-all duration-200 hover:bg-[#2A2A2A] ${
+              profileOpen ? 'ring-2 ring-[#111] ring-offset-2 ring-offset-[#F4F4F1]' : ''
+            }`}
             type="button"
             aria-label="Profil"
             aria-expanded={profileOpen}
             onClick={() => setProfileOpen(v => !v)}
           >
-            <span className="text-sm font-semibold">{user.name.charAt(0).toUpperCase()}</span>
+            {user.name.charAt(0).toUpperCase()}
           </button>
         </header>
 
-        {/* Zone de contenu */}
-        <div className="p-8 flex-1 md:p-8 sm:p-5">
-          {renderPage()}
+        {/* Zone de contenu : la page entre en douceur à chaque changement d'onglet */}
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
+          <div key={currentPage} className="sd-page h-full">
+            {renderPage()}
+          </div>
         </div>
       </main>
 

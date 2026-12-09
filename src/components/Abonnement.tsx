@@ -1,26 +1,27 @@
 // frontend/src/components/Abonnements.tsx
-import { useState, useEffect } from 'react';
-import { 
-  FiCreditCard, FiPlus, FiRefreshCw, FiDollarSign, 
-  FiUsers, FiClock, FiXCircle, FiCheckCircle,
+import { useState, useEffect, useRef } from 'react';
+import type { ReactNode } from 'react';
+import {
+  FiCreditCard, FiPlus, FiRefreshCw, FiDollarSign,
+  FiClock, FiXCircle, FiCheckCircle,
   FiAlertCircle, FiCalendar, FiTrendingUp, FiSearch,
-  FiFilter, FiMoreVertical, FiSend, FiPauseCircle,
-  FiPlayCircle, FiDownload, FiEye, FiEdit2, FiTrash2
+  FiMoreVertical, FiSend, FiPauseCircle,
+  FiPlayCircle, FiDownload, FiEye, FiEdit2, FiTrash2,
+  FiChevronDown, FiCheck, FiX
 } from 'react-icons/fi';
-import { BiBuildings } from 'react-icons/bi';
 import { invoke } from '@tauri-apps/api/core';
 
 // ================================================================
-// TYPES
+// TYPES (inchangés : ils reflètent le backend)
 // ================================================================
 
 interface Abonnement {
   abonnement_id: string;
   id_etablissement: string;
-  nom_etablissement: string;  // ✅ AJOUTÉ - Nom déchiffré de l'établissement
+  nom_etablissement: string;  // ✅ Nom déchiffré de l'établissement
   licence_id: string;
   offre_id?: string;
-  plan: string;  // ✅ Changé de 'BASIC' | 'PREMIUM' | 'ENTERPRISE' à string
+  plan: string;
   duree: 'MENSUEL' | 'TRIMESTRIEL' | 'SEMESTRIEL' | 'ANNUEL' | 'A_VIE';
   montant_original: number;
   montant_remise: number;
@@ -60,23 +61,14 @@ interface AbonnementStats {
   suspendu: number;
   expire: number;
   annule: number;
-  plans: Record<string, number>;  // ✅ Changé pour être dynamique
-}
-
-interface StatusBadgeProps {
-  status: Abonnement['statut'];
+  plans: Record<string, number>;
 }
 
 interface StatCardProps {
   label: string;
   value: string | number;
   unit?: string;
-  color: string;
   icon: React.ElementType;
-  trend?: {
-    value: number;
-    positive: boolean;
-  };
 }
 
 interface AbonnementsProps {
@@ -106,11 +98,8 @@ function rangPlan(nom: string): number {
   return -1;
 }
 
-// ✅ Ordre des durées — sert à proposer, en plus des plans supérieurs, les
-// offres du MÊME plan mais avec un engagement plus long (ex: Golden Mensuel
-// -> Golden Trimestriel/Annuel). Avant ce correctif, seules les offres d'un
-// plan strictement supérieur étaient proposées : passer de "Golden Mensuel"
-// à "Golden Trimestriel" affichait "Aucune offre supérieure disponible."
+// ✅ Ordre des durées — permet de proposer aussi les offres du MÊME plan
+// avec un engagement plus long (ex: Golden Mensuel -> Golden Trimestriel).
 function rangDuree(duree: string): number {
   const ordre = ['MENSUEL', 'TRIMESTRIEL', 'SEMESTRIEL', 'ANNUEL', 'A_VIE'];
   return ordre.indexOf(duree);
@@ -141,57 +130,6 @@ function getStatusLabel(status: Abonnement['statut']): string {
   return labels[status] || status;
 }
 
-function getStatusConfig(status: Abonnement['statut']) {
-  const configs = {
-    'ACTIF': { 
-      bg: 'bg-[rgba(57,211,83,0.15)]', 
-      text: 'text-[#39d353]', 
-      border: 'border-[rgba(57,211,83,0.3)]',
-      icon: FiCheckCircle
-    },
-    'SUSPENDU': { 
-      bg: 'bg-[rgba(227,179,65,0.15)]', 
-      text: 'text-[#e3b341]', 
-      border: 'border-[rgba(227,179,65,0.3)]',
-      icon: FiPauseCircle
-    },
-    'EXPIRE': { 
-      bg: 'bg-[rgba(248,81,73,0.15)]', 
-      text: 'text-[#f85149]', 
-      border: 'border-[rgba(248,81,73,0.3)]',
-      icon: FiAlertCircle
-    },
-    'ANNULE': { 
-      bg: 'bg-[#1c2330]', 
-      text: 'text-[#484f58]', 
-      border: 'border-[#21262d]',
-      icon: FiXCircle
-    },
-    'EN_ATTENTE_PAIEMENT': { 
-      bg: 'bg-[rgba(56,139,253,0.15)]', 
-      text: 'text-[#388bfd]', 
-      border: 'border-[rgba(56,139,253,0.3)]',
-      icon: FiClock
-    }
-  };
-  return configs[status] || configs['ACTIF'];
-}
-
-// ✅ Fonction pour obtenir la config du plan (dynamique)
-function getPlanConfig(plan: string) {
-  const lowerPlan = plan.toLowerCase();
-  if (lowerPlan === 'basic' || lowerPlan === 'basique') {
-    return { bg: 'bg-[#1c2330]', text: 'text-[#484f58]', border: 'border-[#21262d]', icon: FiCreditCard };
-  }
-  if (lowerPlan === 'premium') {
-    return { bg: 'bg-[rgba(57,211,83,0.15)]', text: 'text-[#39d353]', border: 'border-[rgba(57,211,83,0.3)]', icon: FiTrendingUp };
-  }
-  if (lowerPlan === 'gold' || lowerPlan === 'enterprise') {
-    return { bg: 'bg-[rgba(56,139,253,0.15)]', text: 'text-[#388bfd]', border: 'border-[rgba(56,139,253,0.3)]', icon: BiBuildings };
-  }
-  return { bg: 'bg-[#1c2330]', text: 'text-[#484f58]', border: 'border-[#21262d]', icon: FiCreditCard };
-}
-
 function getDureeLabel(duree: Abonnement['duree']): string {
   const labels = {
     'MENSUEL': 'Mensuel',
@@ -203,235 +141,257 @@ function getDureeLabel(duree: Abonnement['duree']): string {
   return labels[duree] || duree;
 }
 
+// Styles partagés (noir & blanc, identiques aux pages Clés d'activation et Offres)
+const btn = "inline-flex h-9 cursor-pointer items-center justify-center gap-2 rounded-[10px] border px-3.5 text-[13px] font-medium transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-40";
+const btnLight = `${btn} border-[#E7E7E4] bg-white text-[#111] hover:border-[#CFCFCA]`;
+const btnDark = `${btn} border-[#111] bg-[#111] text-white hover:bg-[#2A2A2A]`;
+const field = "w-full rounded-[10px] border border-[#E7E7E4] bg-white px-3 py-2 text-[13px] text-[#111] outline-none transition-colors focus:border-[#111]";
+const label = "mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#71717A]";
+const iconBtn = "flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[#E7E7E4] bg-white text-[#52525B] transition-colors hover:border-[#111] hover:text-[#111]";
+const smallBtn = "inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[#E7E7E4] bg-white px-2.5 text-[12px] font-medium text-[#52525B] transition-colors hover:border-[#111] hover:bg-[#111] hover:text-white";
+
 // ================================================================
 // COMPOSANTS
 // ================================================================
 
-function StatusBadge({ status }: StatusBadgeProps) {
-  const config = getStatusConfig(status);
-  const Icon = config.icon;
-
+function StatusBadge({ status }: { status: Abonnement['statut'] }) {
+  const cls: Record<Abonnement['statut'], string> = {
+    ACTIF: 'border-[#D4D4D8] bg-white text-[#111]',
+    SUSPENDU: 'border-[#111] bg-[#111] text-white',
+    EXPIRE: 'border-[#E7E7E4] bg-[#F4F4F5] text-[#71717A]',
+    ANNULE: 'border-[#111] bg-white text-[#111]',
+    EN_ATTENTE_PAIEMENT: 'border-dashed border-[#A1A1AA] bg-white text-[#52525B]',
+  };
   return (
-    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium tracking-[0.3px] whitespace-nowrap border animate-[badgeAppear_0.3s_ease] ${config.bg} ${config.text} ${config.border}`}>
-      <Icon size={12} className="animate-[iconSpin_0.3s_ease]" />
+    <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${cls[status] || cls.EXPIRE}`}>
+      <span className="h-1.5 w-1.5 rounded-full bg-current" />
       {getStatusLabel(status)}
     </span>
   );
 }
 
 function PlanBadge({ plan }: { plan: string }) {
-  const config = getPlanConfig(plan);
-  const Icon = config.icon;
-
-  return (
-    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap border ${config.bg} ${config.text} ${config.border}`}>
-      <Icon size={12} />
-      {plan}
-    </span>
-  );
+  const rang = rangPlan(plan);
+  const cls = rang >= 2
+    ? 'border-[#111] bg-[#111] text-white'
+    : rang === 1
+      ? 'border-[#111] bg-white text-[#111]'
+      : 'border-[#E7E7E4] bg-[#F4F4F5] text-[#52525B]';
+  return <span className={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${cls}`}>{plan}</span>;
 }
 
 function DureeBadge({ duree }: { duree: Abonnement['duree'] }) {
   return (
-    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap border bg-[rgba(139,148,158,0.1)] text-[#8b949e] border-[#21262d]">
-      <FiClock size={12} />
+    <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#E7E7E4] bg-white px-2 py-0.5 text-[11px] font-medium text-[#71717A]">
+      <FiClock size={11} />
       {getDureeLabel(duree)}
     </span>
   );
 }
 
-function StatCard({ label, value, unit = '', color, icon: Icon, trend }: StatCardProps) {
+// ✅ Menu déroulant personnalisé pour les filtres (même composant que la page Clés d'activation)
+function SelectBox({ value, onChange, options }: { value: string; onChange: (v: string) => void; options: { value: string; label: string }[] }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: globalThis.MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const current = options.find(o => o.value === value) || options[0];
+
   return (
-    <div className={`bg-[#0d1117] p-5 relative overflow-hidden border-l-[3px] transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[0_8px_20px_rgba(0,0,0,0.3)] animate-[statAppear_0.5s_ease]`} style={{ borderLeftColor: color }}>
-      <div className="flex items-center justify-between mb-3">
-        <span className="text-[11px] font-semibold tracking-[0.8px] uppercase text-[#484f58]">{label}</span>
-        <div className="w-8 h-8 flex items-center justify-center transition-transform duration-300" style={{ background: `${color}20`, color }}>
-          <Icon size={18} />
-        </div>
-      </div>
-      <div className="flex items-baseline gap-1 mb-2">
-        <span className="text-[32px] font-light tracking-[-1px] text-[#e6edf3] leading-none">{typeof value === 'number' ? value.toLocaleString() : value}</span>
-        {unit && <span className="text-sm text-[#484f58]">{unit}</span>}
-      </div>
-      {trend && (
-        <div className={`flex items-center gap-1 text-xs ${trend.positive ? 'text-[#39d353]' : 'text-[#f85149]'}`}>
-          <FiTrendingUp size={12} style={{ transform: trend.positive ? 'none' : 'rotate(180deg)' }} />
-          <span>{trend.value}% ce mois</span>
+    <div className="relative" ref={ref}>
+      <button
+        type="button"
+        onClick={() => setOpen(o => !o)}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        className={`inline-flex h-9 cursor-pointer items-center gap-2 rounded-[10px] border bg-white px-3.5 text-[13px] font-medium text-[#111] transition-colors ${open ? 'border-[#111]' : 'border-[#E7E7E4] hover:border-[#CFCFCA]'}`}
+      >
+        {current?.label}
+        <span className={`text-[#A1A1AA] transition-transform duration-200 ${open ? 'rotate-180' : ''}`}><FiChevronDown size={14} /></span>
+      </button>
+      {open && (
+        <div
+          role="listbox"
+          className="absolute left-0 top-[calc(100%+6px)] z-50 w-max min-w-full rounded-xl border border-[#E7E7E4] bg-white p-1 shadow-[0_12px_28px_rgba(0,0,0,0.08)] animate-[abFade_0.15s]"
+        >
+          {options.map(o => (
+            <button
+              key={o.value}
+              type="button"
+              role="option"
+              aria-selected={o.value === value}
+              onClick={() => { onChange(o.value); setOpen(false); }}
+              className={`flex w-full cursor-pointer items-center justify-between gap-6 rounded-lg px-3 py-2 text-left text-[13px] transition-colors hover:bg-[#F4F4F5] ${o.value === value ? 'font-semibold text-[#111]' : 'text-[#52525B]'}`}
+            >
+              {o.label}
+              {o.value === value && <FiCheck size={13} strokeWidth={2.5} />}
+            </button>
+          ))}
         </div>
       )}
-      <div className="absolute bottom-0 left-0 right-0 h-0.5 animate-[stripeExpand_0.5s_ease_forwards_0.2s]" style={{ background: color, transformOrigin: 'left' }} />
     </div>
   );
 }
 
-function SubscriptionCard({ subscription, onAction, role }: { subscription: Abonnement; onAction: (action: string, id: string) => void; role: 'superadmin' | 'admin' | 'receptionniste'; }) {
+function StatCard({ label: lbl, value, unit = '', icon: Icon }: StatCardProps) {
+  return (
+    <div className="rounded-2xl border border-[#E7E7E4] bg-white px-5 py-4 animate-[abUp_0.45s_cubic-bezier(0.22,1,0.36,1)_both]">
+      <div className="mb-3 flex items-center justify-between">
+        <span className="text-[11px] font-medium text-[#71717A]">{lbl}</span>
+        <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#E7E7E4] text-[#52525B]"><Icon size={15} /></span>
+      </div>
+      <div className="flex items-baseline gap-1.5">
+        <span className="text-[26px] font-semibold leading-none tracking-[-0.03em] tabular-nums text-[#111]">{typeof value === 'number' ? value.toLocaleString() : value}</span>
+        {unit && <span className="text-[12px] text-[#71717A]">{unit}</span>}
+      </div>
+    </div>
+  );
+}
+
+function Meta({ icon: Icon, name, value }: { icon: React.ElementType; name: string; value: string }) {
+  return (
+    <div className="min-w-0 rounded-xl border border-[#E7E7E4] bg-white px-3 py-2">
+      <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-[0.1em] text-[#A1A1AA]"><Icon size={11} />{name}</div>
+      <div className="mt-0.5 truncate text-[13px] font-medium text-[#111]" title={value}>{value}</div>
+    </div>
+  );
+}
+
+function SubscriptionCard({ subscription, onAction, role, index }: { subscription: Abonnement; onAction: (action: string, id: string) => void; role: 'superadmin' | 'admin' | 'receptionniste'; index: number }) {
   const canManage = role === 'superadmin';
   const canReactivate = role === 'superadmin' || role === 'receptionniste';
+  const remise = subscription.montant_remise > 0 && subscription.montant_original > 0
+    ? Math.round((subscription.montant_remise / subscription.montant_original) * 100)
+    : 0;
+
   return (
-    <div className="bg-[#0d1117] border border-[#21262d] flex flex-col transition-all duration-300 hover:-translate-y-0.5 hover:border-[#30363d] hover:shadow-[0_8px_20px_rgba(0,0,0,0.2)] animate-[cardAppear_0.3s_ease_forwards] opacity-0">
-      <div className="p-4 border-b border-[#21262d] flex items-start justify-between">
-        <div className="flex gap-3">
-          <div className="w-10 h-10 bg-[#1c2330] border border-[#21262d] flex items-center justify-center font-semibold text-base text-[#388bfd] transition-all duration-200">
-            {subscription.nom_etablissement?.charAt(0) || '?'}  {/* ✅ Utiliser le nom */}
+    <div
+      className="flex flex-col rounded-2xl border border-[#E7E7E4] bg-white transition-colors duration-200 hover:border-[#111] animate-[abUp_0.45s_cubic-bezier(0.22,1,0.36,1)_both]"
+      style={{ animationDelay: `${Math.min(index, 8) * 45}ms` }}
+    >
+      {/* En-tête */}
+      <div className="flex items-start justify-between gap-3 p-4 pb-3">
+        <div className="flex min-w-0 gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#111] text-[15px] font-semibold text-white">
+            {subscription.nom_etablissement?.charAt(0).toUpperCase() || '?'}
           </div>
-          <div>
-            <h3 className="text-[15px] font-semibold mb-1">
-              {subscription.nom_etablissement || 'Établissement inconnu'}  {/* ✅ Afficher le nom */}
+          <div className="min-w-0">
+            <h3 className="mb-1.5 truncate text-[15px] font-semibold tracking-[-0.01em] text-[#111]">
+              {subscription.nom_etablissement || 'Établissement inconnu'}
             </h3>
-            <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="flex flex-wrap items-center gap-1.5">
               <PlanBadge plan={subscription.plan} />
               <DureeBadge duree={subscription.duree} />
             </div>
           </div>
         </div>
-        <button 
-          className="bg-transparent border border-[#21262d] w-8 h-8 flex items-center justify-center text-[#8b949e] cursor-pointer transition-all duration-200 hover:bg-[#161b22] hover:border-[#30363d] hover:text-[#e6edf3]"
-          onClick={() => onAction('menu', subscription.abonnement_id)}
-        >
-          <FiMoreVertical size={16} />
+        <button className={iconBtn} onClick={() => onAction('menu', subscription.abonnement_id)} aria-label="Plus d'actions">
+          <FiMoreVertical size={15} />
         </button>
       </div>
 
-      <div className="p-4 flex-1">
-        <div className="mb-4 pb-4 border-b border-[#21262d]">
-          <span className="block text-[11px] uppercase tracking-[0.8px] text-[#484f58] mb-1">Montant</span>
-          <span className="text-lg font-semibold text-[#e6edf3] font-['DM_Mono']">
+      {/* Montant + statut */}
+      <div className="flex items-end justify-between gap-3 px-4 pb-3">
+        <div>
+          <span className="mb-0.5 block text-[10px] uppercase tracking-[0.12em] text-[#A1A1AA]">Montant</span>
+          <span className="font-mono text-[19px] font-semibold tracking-[-0.02em] text-[#111]">
             {formatMontant(subscription.montant_final, subscription.devise)}
           </span>
-          {subscription.montant_remise > 0 && (
-            <span className="ml-2 text-xs text-[#39d353]">
-              -{Math.round((subscription.montant_remise / subscription.montant_original) * 100)}%
-            </span>
-          )}
+          {remise > 0 && <span className="ml-2 rounded-md border border-[#E7E7E4] bg-[#F4F4F5] px-1.5 py-0.5 text-[11px] font-medium text-[#52525B]">-{remise}%</span>}
         </div>
-
-        <div className="flex flex-col gap-3 mb-4">
-          <div className="flex items-center gap-3 text-[#8b949e]">
-            <FiCalendar size={14} className="text-[#484f58]" />
-            <div className="flex-1">
-              <span className="block text-[11px] text-[#484f58] mb-0.5">Début</span>
-              <span className="text-[13px] font-medium text-[#e6edf3]">{formatDate(subscription.date_debut)}</span>
-            </div>
-          </div>
-          <div className="flex items-center gap-3 text-[#8b949e]">
-            <FiClock size={14} className="text-[#484f58]" />
-            <div className="flex-1">
-              <span className="block text-[11px] text-[#484f58] mb-0.5">Prochaine facturation</span>
-              <span className="text-[13px] font-medium text-[#e6edf3]">
-                {subscription.date_prochain_paiement ? formatDate(subscription.date_prochain_paiement) : '—'}
-              </span>
-            </div>
-          </div>
-          {subscription.date_fin && (
-            <div className="flex items-center gap-3 text-[#8b949e]">
-              <FiXCircle size={14} className="text-[#484f58]" />
-              <div className="flex-1">
-                <span className="block text-[11px] text-[#484f58] mb-0.5">Date fin</span>
-                <span className="text-[13px] font-medium text-[#e6edf3]">{formatDate(subscription.date_fin)}</span>
-              </div>
-            </div>
-          )}
-          <div className="flex items-center gap-3 text-[#8b949e]">
-            <FiRefreshCw size={14} className="text-[#484f58]" />
-            <div className="flex-1">
-              <span className="block text-[11px] text-[#484f58] mb-0.5">Renouvellement</span>
-              <span className="text-[13px] font-medium text-[#e6edf3]">
-                {subscription.renouvellement_auto ? 'Automatique' : 'Manuel'}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <div className="mt-3">
-          <StatusBadge status={subscription.statut} />
-        </div>
+        <StatusBadge status={subscription.statut} />
       </div>
 
-      <div className="p-4 border-t border-[#21262d] bg-[#161b22]">
-        <div className="flex flex-wrap gap-2">
-          <button 
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#388bfd] hover:border-[#388bfd] hover:text-white"
-            onClick={() => onAction('view', subscription.abonnement_id)}
-            title="Voir les détails"
-          >
-            <FiEye size={14} />
-            <span>Détails</span>
+      {/* Métadonnées : cartes séparées */}
+      <div className="grid flex-1 grid-cols-2 gap-2 px-4 pb-4">
+        <Meta icon={FiCalendar} name="Début" value={formatDate(subscription.date_debut)} />
+        <Meta icon={FiClock} name="Prochaine facture" value={subscription.date_prochain_paiement ? formatDate(subscription.date_prochain_paiement) : '—'} />
+        {subscription.date_fin && <Meta icon={FiXCircle} name="Date fin" value={formatDate(subscription.date_fin)} />}
+        <Meta icon={FiRefreshCw} name="Renouvellement" value={subscription.renouvellement_auto ? 'Automatique' : 'Manuel'} />
+      </div>
+
+      {/* Actions */}
+      <div className="flex flex-wrap gap-1.5 border-t border-[#E7E7E4] p-3">
+        <button className={smallBtn} onClick={() => onAction('view', subscription.abonnement_id)} title="Voir les détails">
+          <FiEye size={13} /> Détails
+        </button>
+
+        {canManage && subscription.statut === 'ACTIF' && (
+          <>
+            <button className={smallBtn} onClick={() => onAction('suspend', subscription.abonnement_id)} title="Suspendre l'abonnement">
+              <FiPauseCircle size={13} /> Suspendre
+            </button>
+            <button className={smallBtn} onClick={() => onAction('cancel', subscription.abonnement_id)} title="Annuler l'abonnement">
+              <FiXCircle size={13} /> Annuler
+            </button>
+          </>
+        )}
+
+        {canManage && (subscription.statut === 'ACTIF' || subscription.statut === 'SUSPENDU') && (
+          <button className={smallBtn} onClick={() => onAction('upgrade', subscription.abonnement_id)} title="Changer d'offre">
+            <FiTrendingUp size={13} /> Changer d'offre
           </button>
-          
-          {canManage && subscription.statut === 'ACTIF' && (
-            <>
-              <button
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#f85149] hover:border-[#f85149] hover:text-white"
-                onClick={() => onAction('suspend', subscription.abonnement_id)}
-                title="Suspendre l'abonnement"
-              >
-                <FiPauseCircle size={14} />
-                <span>Suspendre</span>
-              </button>
-              <button
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#f85149] hover:border-[#f85149] hover:text-white"
-                onClick={() => onAction('cancel', subscription.abonnement_id)}
-                title="Annuler l'abonnement"
-              >
-                <FiXCircle size={14} />
-                <span>Annuler</span>
-              </button>
-            </>
-          )}
+        )}
 
-          {canManage && (subscription.statut === 'ACTIF' || subscription.statut === 'SUSPENDU') && (
-            <button
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#388bfd] hover:border-[#388bfd] hover:text-white"
-              onClick={() => onAction('upgrade', subscription.abonnement_id)}
-              title="Changer d'offre"
-            >
-              <FiTrendingUp size={14} />
-              <span>Changer d'offre</span>
+        {canReactivate && (subscription.statut === 'SUSPENDU' || subscription.statut === 'EXPIRE') && (
+          <button
+            className="inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[#111] bg-[#111] px-2.5 text-[12px] font-medium text-white transition-colors hover:bg-[#2A2A2A]"
+            onClick={() => onAction('reactivate', subscription.abonnement_id)}
+            title="Enregistrer le paiement et réactiver l'abonnement"
+          >
+            <FiPlayCircle size={13} /> Encaisser &amp; réactiver
+          </button>
+        )}
+
+        {canManage && subscription.statut === 'EN_ATTENTE_PAIEMENT' && (
+          <button className={smallBtn} onClick={() => onAction('remind', subscription.abonnement_id)} title="Envoyer un rappel">
+            <FiSend size={13} /> Relancer
+          </button>
+        )}
+
+        {canManage && (
+          <>
+            <div className="flex-1" />
+            <button className={`${smallBtn} !px-2`} onClick={() => onAction('edit', subscription.abonnement_id)} title="Modifier" aria-label="Modifier">
+              <FiEdit2 size={13} />
             </button>
-          )}
-
-          {canReactivate && (subscription.statut === 'SUSPENDU' || subscription.statut === 'EXPIRE') && (
-            <button
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#39d353] hover:border-[#39d353] hover:text-black"
-              onClick={() => onAction('reactivate', subscription.abonnement_id)}
-              title="Enregistrer le paiement et réactiver l'abonnement"
-            >
-              <FiPlayCircle size={14} />
-              <span>Encaisser &amp; réactiver</span>
+            <button className={`${smallBtn} !px-2`} onClick={() => onAction('delete', subscription.abonnement_id)} title="Supprimer" aria-label="Supprimer">
+              <FiTrash2 size={13} />
             </button>
-          )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
 
-          {canManage && subscription.statut === 'EN_ATTENTE_PAIEMENT' && (
-            <button
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#e3b341] hover:border-[#e3b341] hover:text-black"
-              onClick={() => onAction('remind', subscription.abonnement_id)}
-              title="Envoyer un rappel"
-            >
-              <FiSend size={14} />
-              <span>Relancer</span>
-            </button>
-          )}
-
-          {canManage && (
-            <>
-              <button
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#388bfd] hover:border-[#388bfd] hover:text-white"
-                onClick={() => onAction('edit', subscription.abonnement_id)}
-                title="Modifier"
-              >
-                <FiEdit2 size={14} />
-              </button>
-
-              <button
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#21262d] bg-[#0d1117] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#f85149] hover:border-[#f85149] hover:text-white"
-                onClick={() => onAction('delete', subscription.abonnement_id)}
-                title="Supprimer"
-              >
-                <FiTrash2 size={14} />
-              </button>
-            </>
-          )}
+// Coque commune des modals (centrés, surfaces pleines)
+function ModalShell({ title, subtitle, onClose, children, footer }: { title: string; subtitle: ReactNode; onClose: () => void; children: ReactNode; footer: ReactNode }) {
+  return (
+    <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/40 p-5 animate-[abFade_0.2s]" onClick={onClose}>
+      <div className="w-full max-w-[460px] rounded-2xl border border-[#E7E7E4] bg-white animate-[abUp_0.3s_cubic-bezier(0.22,1,0.36,1)_both]" onClick={e => e.stopPropagation()}>
+        <div className="flex items-start justify-between gap-3 border-b border-[#E7E7E4] p-5 pb-4">
+          <div className="min-w-0">
+            <h3 className="text-[15px] font-semibold text-[#111]">{title}</h3>
+            <p className="mt-1 text-[12px] text-[#71717A]">{subtitle}</p>
+          </div>
+          <button className={`${iconBtn} !h-7 !w-7 shrink-0`} onClick={onClose} aria-label="Fermer"><FiX size={14} /></button>
         </div>
+        <div className="p-5">{children}</div>
+        <div className="flex justify-end gap-2 border-t border-[#E7E7E4] p-4 pt-3">{footer}</div>
       </div>
     </div>
   );
@@ -483,57 +443,35 @@ function PaiementModal({ subscription, onClose, onSuccess, onNotify }: {
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={onClose}>
-      <div className="bg-[#0d1117] border border-[#21262d] w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
-        <h3 className="text-base font-semibold mb-1 text-[#e6edf3]">Encaisser un paiement</h3>
-        <p className="text-[13px] text-[#8b949e] mb-4">
-          {subscription.nom_etablissement} — la réactivation n'aura lieu qu'une fois ce paiement enregistré.
-        </p>
-
-        <label className="block text-[11px] uppercase tracking-[0.8px] text-[#484f58] mb-1">Montant (XOF)</label>
-        <input
-          type="number"
-          value={montant}
-          onChange={e => setMontant(parseInt(e.target.value) || 0)}
-          className="w-full h-10 px-3 mb-3 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] focus:border-[#388bfd] focus:outline-none"
-        />
-
-        <label className="block text-[11px] uppercase tracking-[0.8px] text-[#484f58] mb-1">Moyen de paiement</label>
-        <select
-          value={moyenPaiement}
-          onChange={e => setMoyenPaiement(e.target.value)}
-          className="w-full h-10 px-3 mb-3 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] focus:border-[#388bfd] focus:outline-none"
-        >
-          <option value="ESPECES">Espèces</option>
-          <option value="MTN_MONEY">MTN Money</option>
-          <option value="AIRTELL_MONEY">Airtel Money</option>
-          <option value="ORANGE_MONEY">Orange Money</option>
-          <option value="CARTE">Carte</option>
-          <option value="WAVE">Wave</option>
-        </select>
-
-        <label className="block text-[11px] uppercase tracking-[0.8px] text-[#484f58] mb-1">Note (optionnel)</label>
-        <input
-          type="text"
-          value={description}
-          onChange={e => setDescription(e.target.value)}
-          className="w-full h-10 px-3 mb-5 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] focus:border-[#388bfd] focus:outline-none"
-        />
-
-        <div className="flex justify-end gap-2">
-          <button className="px-4 py-2 text-[13px] border border-[#21262d] text-[#8b949e] hover:text-[#e6edf3]" onClick={onClose} disabled={submitting}>
-            Annuler
-          </button>
-          <button
-            className="px-4 py-2 text-[13px] bg-[#39d353] text-black font-medium disabled:opacity-50"
-            onClick={handleSubmit}
-            disabled={submitting}
-          >
+    <ModalShell
+      title="Encaisser un paiement"
+      subtitle={<>{subscription.nom_etablissement} — la réactivation n'aura lieu qu'une fois ce paiement enregistré.</>}
+      onClose={onClose}
+      footer={
+        <>
+          <button className={btnLight} onClick={onClose} disabled={submitting}>Annuler</button>
+          <button className={btnDark} onClick={handleSubmit} disabled={submitting}>
             {submitting ? 'Enregistrement...' : 'Encaisser et réactiver'}
           </button>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    >
+      <label className={label}>Montant (XOF)</label>
+      <input type="number" value={montant} onChange={e => setMontant(parseInt(e.target.value) || 0)} className={`${field} mb-4`} />
+
+      <label className={label}>Moyen de paiement</label>
+      <select value={moyenPaiement} onChange={e => setMoyenPaiement(e.target.value)} className={`${field} mb-4 cursor-pointer`}>
+        <option value="ESPECES">Espèces</option>
+        <option value="MTN_MONEY">MTN Money</option>
+        <option value="AIRTELL_MONEY">Airtel Money</option>
+        <option value="ORANGE_MONEY">Orange Money</option>
+        <option value="CARTE">Carte</option>
+        <option value="WAVE">Wave</option>
+      </select>
+
+      <label className={label}>Note (optionnel)</label>
+      <input type="text" value={description} onChange={e => setDescription(e.target.value)} className={field} />
+    </ModalShell>
   );
 }
 
@@ -559,8 +497,7 @@ function UpgradeModal({ subscription, onClose, onSuccess, onNotify }: {
         if (result.success) {
           const rangPlanActuel = rangPlan(subscription.plan);
           const rangDureeActuelle = rangDuree(subscription.duree);
-          // ✅ Une offre est proposée si elle est d'un plan supérieur (quelle
-          // que soit la durée), OU du même plan avec un engagement plus long.
+          // ✅ Proposée si plan supérieur (quelle que soit la durée), OU même plan avec engagement plus long.
           const disponibles = result.data.filter(o => {
             const rp = rangPlan(o.nom);
             if (rp > rangPlanActuel) return true;
@@ -604,45 +541,36 @@ function UpgradeModal({ subscription, onClose, onSuccess, onNotify }: {
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={onClose}>
-      <div className="bg-[#0d1117] border border-[#21262d] w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
-        <h3 className="text-base font-semibold mb-1 text-[#e6edf3]">Changer d'offre</h3>
-        <p className="text-[13px] text-[#8b949e] mb-4">
-          {subscription.nom_etablissement} — offre actuelle : <strong className="text-[#e6edf3]">{subscription.plan} ({getDureeLabel(subscription.duree)})</strong>
-        </p>
-
-        {loadingOffres ? (
-          <p className="text-[13px] text-[#8b949e] mb-4">Chargement des offres...</p>
-        ) : offres.length === 0 ? (
-          <p className="text-[13px] text-[#8b949e] mb-4">Aucun plan supérieur ni engagement plus long disponible pour cette offre.</p>
-        ) : (
-          <select
-            value={selected}
-            onChange={e => setSelected(e.target.value)}
-            className="w-full h-10 px-3 mb-5 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] focus:border-[#388bfd] focus:outline-none"
-          >
+    <ModalShell
+      title="Changer d'offre"
+      subtitle={<>{subscription.nom_etablissement} — offre actuelle : <strong className="text-[#111]">{subscription.plan} ({getDureeLabel(subscription.duree)})</strong></>}
+      onClose={onClose}
+      footer={
+        <>
+          <button className={btnLight} onClick={onClose} disabled={submitting}>Annuler</button>
+          <button className={btnDark} onClick={handleSubmit} disabled={submitting || offres.length === 0}>
+            {submitting ? 'Mise à niveau...' : 'Confirmer la montée de gamme'}
+          </button>
+        </>
+      }
+    >
+      {loadingOffres ? (
+        <p className="text-[13px] text-[#71717A]">Chargement des offres...</p>
+      ) : offres.length === 0 ? (
+        <p className="text-[13px] text-[#71717A]">Aucun plan supérieur ni engagement plus long disponible pour cette offre.</p>
+      ) : (
+        <>
+          <label className={label}>Nouvelle offre</label>
+          <select value={selected} onChange={e => setSelected(e.target.value)} className={`${field} cursor-pointer`}>
             {offres.map(o => (
               <option key={o.offre_id} value={o.offre_id}>
                 {o.nom} — {formatMontant(o.prix)} / {getDureeLabel(o.duree)}
               </option>
             ))}
           </select>
-        )}
-
-        <div className="flex justify-end gap-2">
-          <button className="px-4 py-2 text-[13px] border border-[#21262d] text-[#8b949e] hover:text-[#e6edf3]" onClick={onClose} disabled={submitting}>
-            Annuler
-          </button>
-          <button
-            className="px-4 py-2 text-[13px] bg-[#388bfd] text-white font-medium disabled:opacity-50"
-            onClick={handleSubmit}
-            disabled={submitting || offres.length === 0}
-          >
-            {submitting ? 'Mise à niveau...' : 'Confirmer la montée de gamme'}
-          </button>
-        </div>
-      </div>
-    </div>
+        </>
+      )}
+    </ModalShell>
   );
 }
 
@@ -659,8 +587,7 @@ export default function Abonnements({ onNotify, role }: AbonnementsProps) {
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [filterPlan, setFilterPlan] = useState<string>('all');
 
-  // ✅ Abonnement ciblé par le modal de paiement (réactivation) ou de montée
-  // de gamme actuellement ouvert (null = aucun modal ouvert).
+  // ✅ Abonnement ciblé par le modal de paiement (réactivation) ou de montée de gamme
   const [paiementCible, setPaiementCible] = useState<Abonnement | null>(null);
   const [upgradeCible, setUpgradeCible] = useState<Abonnement | null>(null);
 
@@ -668,13 +595,11 @@ export default function Abonnements({ onNotify, role }: AbonnementsProps) {
   const loadData = async () => {
     setLoading(true);
     try {
-      // Charger les abonnements
       const result = await invoke<{ success: boolean; data: Abonnement[] }>('get_all_abonnements');
       if (result.success) {
         setSubscriptions(result.data);
       }
 
-      // Charger les statistiques
       const statsResult = await invoke<{ success: boolean; data: AbonnementStats }>('get_abonnement_stats');
       if (statsResult.success) {
         setStats(statsResult.data);
@@ -714,17 +639,28 @@ export default function Abonnements({ onNotify, role }: AbonnementsProps) {
     return matchesSearch && matchesStatus && matchesPlan;
   });
 
+  // Options des filtres
+  const statusOptions = [
+    { value: 'all', label: 'Tous les statuts' },
+    { value: 'ACTIF', label: 'Actifs' },
+    { value: 'SUSPENDU', label: 'Suspendus' },
+    { value: 'EXPIRE', label: 'Expirés' },
+    { value: 'ANNULE', label: 'Annulés' },
+    { value: 'EN_ATTENTE_PAIEMENT', label: 'En attente' },
+  ];
+  const planOptions = [
+    { value: 'all', label: 'Tous les plans' },
+    ...Array.from(new Set(subscriptions.map(s => s.plan))).map(p => ({ value: p, label: p })),
+  ];
+
   // ✅ Actions via Tauri
   //
-  // ⚠️ 'suspend'/'cancel' appellent désormais les commandes "_agence", qui
-  // écrivent DIRECTEMENT dans PostgreSQL (base partagée avec Djedje) — c'est
-  // ce qui manquait avant (l'ancien code n'appelait que `update_abonnement`,
-  // qui ne touchait que le cache SQLite local).
+  // ⚠️ 'suspend'/'cancel' appellent les commandes "_agence", qui écrivent
+  // DIRECTEMENT dans PostgreSQL (base partagée avec Djedje).
   //
   // ⚠️ 'reactivate' n'appelle PLUS jamais la réactivation directement : elle
   // ouvre le modal du module de caisse, qui n'autorise la réactivation
-  // qu'après enregistrement d'un paiement (anti-fraude — voir
-  // `enregistrer_entree_caisse` côté backend).
+  // qu'après enregistrement d'un paiement (anti-fraude).
   const handleAction = async (action: string, abonnement_id: string) => {
     const sub = subscriptions.find(s => s.abonnement_id === abonnement_id) || null;
     try {
@@ -794,7 +730,6 @@ export default function Abonnements({ onNotify, role }: AbonnementsProps) {
     try {
       // TODO: Implémenter l'export CSV/PDF
       onNotify('Export en cours...', 'blue');
-      // Simuler un délai
       setTimeout(() => {
         onNotify('Export terminé', 'green');
       }, 1500);
@@ -805,158 +740,96 @@ export default function Abonnements({ onNotify, role }: AbonnementsProps) {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-64">
+      <div className="flex h-64 items-center justify-center">
         <div className="flex flex-col items-center gap-4">
-          <FiRefreshCw size={32} className="text-[#388bfd] animate-spin" />
-          <span className="text-[#484f58]">Chargement des abonnements...</span>
+          <div className="h-8 w-8 animate-spin rounded-full border-2 border-[#111] border-t-transparent" />
+          <span className="text-[13px] text-[#71717A]">Chargement des abonnements...</span>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="animate-[pageEnter_0.4s_ease]">
+    <div className="text-[13px] text-[#111]">
       {/* En-tête */}
-      <div className="flex items-center justify-between mb-6 opacity-0 animate-[slideUp_0.4s_ease_forwards]">
+      <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h2 className="text-xl font-semibold tracking-[-0.5px] mb-1">Gestion des Abonnements</h2>
-          <p className="flex items-center gap-1.5 text-[13px] text-[#484f58]">
-            <FiCreditCard size={12} />
-            {subscriptions.length} abonnements · {localStats.actif} actifs
-          </p>
+          <h2 className="text-[28px] font-semibold leading-none tracking-[-0.035em]">Abonnements</h2>
+          <p className="mt-2 text-[13px] text-[#71717A]">{subscriptions.length} abonnements · {localStats.actif} actifs</p>
         </div>
-        <div className="flex gap-2">
-          <button 
-            className="inline-flex items-center gap-2 px-4 py-2 text-[13px] font-medium cursor-pointer transition-all duration-200 border border-transparent bg-transparent border-[#21262d] text-[#8b949e] hover:border-[#30363d] hover:text-[#e6edf3] hover:-translate-y-0.5" 
-            onClick={handleSync}
-          >
-            <FiRefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Synchroniser
+        <div className="flex flex-wrap gap-2">
+          <button className={btnLight} onClick={handleSync}>
+            <FiRefreshCw size={14} /> Synchroniser
+          </button>
+          <button className={btnLight} onClick={handleExport}>
+            <FiDownload size={14} /> Exporter
           </button>
           {canManage && (
-            <button
-              className="inline-flex items-center gap-2 px-4 py-2 text-[13px] font-medium cursor-pointer transition-all duration-200 border border-transparent bg-[#388bfd] text-white border-[#388bfd] hover:bg-[#58a6ff] hover:border-[#58a6ff] hover:-translate-y-0.5 hover:shadow-[0_4px_12px_rgba(56,139,253,0.3)]"
-              onClick={handleNewSubscription}
-            >
+            <button className={btnDark} onClick={handleNewSubscription}>
               <FiPlus size={14} /> Nouvel abonnement
             </button>
           )}
-          <button 
-            className="inline-flex items-center gap-2 px-4 py-2 text-[13px] font-medium cursor-pointer transition-all duration-200 border border-transparent bg-transparent border-[#21262d] text-[#8b949e] hover:border-[#30363d] hover:text-[#e6edf3] hover:-translate-y-0.5" 
-            onClick={handleExport}
-          >
-            <FiDownload size={14} /> Exporter
-          </button>
         </div>
       </div>
 
-      {/* Statistiques */}
-      <div className="grid grid-cols-4 gap-px bg-[#21262d] border border-[#21262d] mb-6 max-[1100px]:grid-cols-2 max-[480px]:grid-cols-1">
-        <StatCard
-          label="MRR"
-          value={mrr}
-          unit="FCFA"
-          color="#388bfd"
-          icon={FiDollarSign}
-        />
-        <StatCard
-          label="Abonnements actifs"
-          value={localStats.actif}
-          color="#39d353"
-          icon={FiCheckCircle}
-        />
-        <StatCard
-          label="En retard / Suspendus"
-          value={localStats.suspendu}
-          color="#e3b341"
-          icon={FiAlertCircle}
-        />
-        <StatCard
-          label="Expirés / Annulés"
-          value={localStats.expire + localStats.annule}
-          color="#f85149"
-          icon={FiXCircle}
-        />
+      {/* Statistiques : cartes séparées */}
+      <div className="mb-5 grid grid-cols-4 gap-3 max-[1100px]:grid-cols-2 max-[480px]:grid-cols-1">
+        <StatCard label="MRR" value={mrr} unit="FCFA" icon={FiDollarSign} />
+        <StatCard label="Abonnements actifs" value={localStats.actif} icon={FiCheckCircle} />
+        <StatCard label="En retard / Suspendus" value={localStats.suspendu} icon={FiAlertCircle} />
+        <StatCard label="Expirés / Annulés" value={localStats.expire + localStats.annule} icon={FiXCircle} />
       </div>
 
       {/* Filtres et recherche */}
-      <div className="flex gap-4 mb-6 flex-wrap max-[768px]:flex-col">
-        <div className="flex-1 min-w-[280px] relative">
-          <FiSearch className="absolute left-3 top-1/2 -translate-y-1/2 text-[#484f58]" size={16} />
+      <div className="relative z-20 mb-5 flex flex-wrap items-center gap-2.5">
+        <div className="flex min-w-[240px] flex-1 items-center gap-2.5 rounded-[10px] border border-[#E7E7E4] bg-white px-3.5 py-2 transition-colors focus-within:border-[#111] sm:max-w-[320px]">
+          <span className="text-[#A1A1AA]"><FiSearch size={15} /></span>
           <input
             type="text"
             placeholder="Rechercher un établissement..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full h-10 pl-10 pr-3 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] transition-all duration-200 focus:border-[#388bfd] focus:shadow-[0_0_0_3px_rgba(56,139,253,0.1)] focus:outline-none"
+            className="w-full border-none bg-transparent text-[13px] text-[#111] outline-none placeholder:text-[#A1A1AA]"
           />
         </div>
-
-        <div className="flex gap-2 max-[768px]:w-full">
-          <div className="relative min-w-[160px] max-[768px]:flex-1">
-            <FiFilter className="absolute left-3 top-1/2 -translate-y-1/2 text-[#484f58] pointer-events-none" size={14} />
-            <select 
-              className="w-full h-10 pl-9 pr-3 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] cursor-pointer appearance-none transition-all duration-200 focus:border-[#388bfd] focus:outline-none"
-              value={filterStatus}
-              onChange={(e) => setFilterStatus(e.target.value)}
-            >
-              <option value="all">Tous les statuts</option>
-              <option value="ACTIF">Actifs</option>
-              <option value="SUSPENDU">Suspendus</option>
-              <option value="EXPIRE">Expirés</option>
-              <option value="ANNULE">Annulés</option>
-              <option value="EN_ATTENTE_PAIEMENT">En attente</option>
-            </select>
-          </div>
-
-          <div className="relative min-w-[160px] max-[768px]:flex-1">
-            <FiCreditCard className="absolute left-3 top-1/2 -translate-y-1/2 text-[#484f58] pointer-events-none" size={14} />
-            <select 
-              className="w-full h-10 pl-9 pr-3 bg-[#161b22] border border-[#21262d] text-[#e6edf3] text-[13px] cursor-pointer appearance-none transition-all duration-200 focus:border-[#388bfd] focus:outline-none"
-              value={filterPlan}
-              onChange={(e) => setFilterPlan(e.target.value)}
-            >
-              <option value="all">Tous les plans</option>
-              <option value="Basic">Basic</option>
-              <option value="Premium">Premium</option>
-              <option value="Gold">Gold</option>
-              <option value="Enterprise">Enterprise</option>
-            </select>
-          </div>
-        </div>
+        <SelectBox value={filterStatus} onChange={setFilterStatus} options={statusOptions} />
+        <SelectBox value={filterPlan} onChange={setFilterPlan} options={planOptions} />
+        <div className="flex-1" />
+        <span className="text-[12px] text-[#71717A]">{filteredSubscriptions.length} résultat{filteredSubscriptions.length !== 1 ? 's' : ''}</span>
       </div>
 
       {/* Grille des abonnements */}
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(350px,1fr))] gap-px bg-[#21262d] border border-[#21262d] mb-6 max-[768px]:grid-cols-1">
-        {filteredSubscriptions.map((sub) => (
-          <SubscriptionCard
-            key={sub.abonnement_id}
-            subscription={sub}
-            onAction={handleAction}
-            role={role}
-          />
-        ))}
-      </div>
-
-      {/* Message si aucun résultat */}
-      {filteredSubscriptions.length === 0 && (
-        <div className="text-center p-12 bg-[#0d1117] border border-[#21262d] text-[#484f58]">
-          <FiCreditCard size={48} className="mx-auto mb-4 opacity-50" />
-          <h3 className="text-base font-medium mb-2 text-[#8b949e]">Aucun abonnement trouvé</h3>
-          <p className="text-[13px]">Essayez de modifier vos filtres de recherche</p>
+      {filteredSubscriptions.length > 0 ? (
+        <div className="mb-5 grid grid-cols-[repeat(auto-fill,minmax(340px,1fr))] gap-3 max-[768px]:grid-cols-1">
+          {filteredSubscriptions.map((sub, i) => (
+            <SubscriptionCard
+              key={sub.abonnement_id}
+              subscription={sub}
+              onAction={handleAction}
+              role={role}
+              index={i}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="mb-5 flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#CFCFCA] bg-white py-16 text-center">
+          <span className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-[#E7E7E4] text-[#A1A1AA]"><FiCreditCard size={18} /></span>
+          <p className="text-[14px] font-medium text-[#111]">Aucun abonnement trouvé</p>
+          <p className="mt-1 text-[12px] text-[#71717A]">Essayez de modifier vos filtres de recherche.</p>
         </div>
       )}
 
       {/* Pagination simple */}
-      <div className="flex items-center justify-between py-4 max-[768px]:flex-col max-[768px]:gap-3 max-[768px]:items-start">
-        <span className="text-xs text-[#484f58]">
+      <div className="flex items-center justify-between gap-3 py-2 max-[768px]:flex-col max-[768px]:items-start">
+        <span className="text-[12px] text-[#71717A]">
           Affichage de {filteredSubscriptions.length} sur {subscriptions.length} abonnements
         </span>
         <div className="flex gap-1.5">
-          <button className="px-3 py-1.5 bg-transparent border border-[#21262d] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:bg-[#1c2330] hover:border-[#30363d] hover:text-[#e6edf3] disabled:opacity-50 disabled:cursor-not-allowed" disabled>Précédent</button>
-          <button className="px-3 py-1.5 bg-[#388bfd] border border-[#388bfd] text-white text-xs cursor-pointer transition-all duration-200">1</button>
-          <button className="px-3 py-1.5 bg-transparent border border-[#21262d] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:bg-[#1c2330] hover:border-[#30363d] hover:text-[#e6edf3]">2</button>
-          <button className="px-3 py-1.5 bg-transparent border border-[#21262d] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:bg-[#1c2330] hover:border-[#30363d] hover:text-[#e6edf3]">3</button>
-          <button className="px-3 py-1.5 bg-transparent border border-[#21262d] text-[#8b949e] text-xs cursor-pointer transition-all duration-200 hover:bg-[#1c2330] hover:border-[#30363d] hover:text-[#e6edf3]">Suivant</button>
+          <button className={`${btnLight} !h-8 !px-3 !text-[12px]`} disabled>Précédent</button>
+          <button className={`${btnDark} !h-8 !px-3 !text-[12px]`}>1</button>
+          <button className={`${btnLight} !h-8 !px-3 !text-[12px]`}>2</button>
+          <button className={`${btnLight} !h-8 !px-3 !text-[12px]`}>3</button>
+          <button className={`${btnLight} !h-8 !px-3 !text-[12px]`}>Suivant</button>
         </div>
       </div>
 
@@ -979,40 +852,13 @@ export default function Abonnements({ onNotify, role }: AbonnementsProps) {
       )}
 
       <style>{`
-        @keyframes pageEnter {
-          from { opacity: 0; transform: translateY(20px); }
-          to { opacity: 1; transform: translateY(0); }
+        @keyframes abFade { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes abUp {
+          from { opacity: 0; transform: translateY(14px); }
+          to   { opacity: 1; transform: translateY(0); }
         }
-        @keyframes slideUp {
-          from { opacity: 0; transform: translateY(20px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-        @keyframes badgeAppear {
-          from { transform: scale(0.8); opacity: 0; }
-          to { transform: scale(1); opacity: 1; }
-        }
-        @keyframes iconSpin {
-          from { transform: rotate(-180deg); opacity: 0; }
-          to { transform: rotate(0); opacity: 1; }
-        }
-        @keyframes statAppear {
-          from { opacity: 0; transform: translateY(20px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-        @keyframes stripeExpand {
-          from { transform: scaleX(0); }
-          to { transform: scaleX(1); }
-        }
-        @keyframes cardAppear {
-          from { opacity: 0; transform: translateY(20px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-        .hover\\:animate-spin:hover {
-          animation: spin 1s ease infinite;
-        }
-        @keyframes spin {
-          from { transform: rotate(0deg); }
-          to { transform: rotate(360deg); }
+        @media (prefers-reduced-motion: reduce) {
+          [class*="animate-[ab"] { animation: none !important; }
         }
       `}</style>
     </div>

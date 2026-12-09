@@ -564,6 +564,16 @@ pub async fn create_licence(
     // abonnements/evenements_licence (+ un upsert non-destructif de
     // licences pour satisfaire la FK) — ne touche pas à activation_keys/
     // licences locaux, déjà corrects.
+    // ✅ Si cette écriture distante échoue, ce n'est PAS ignoré silencieusement
+    // (voir `djedje_sync_error` dans la réponse plus bas) : avant ce
+    // correctif, `create_licence` répondait toujours "success: true" même
+    // quand l'abonnement n'avait jamais atteint Djedje — l'agence n'avait
+    // alors aucun moyen de savoir qu'un établissement restait "sans
+    // abonnement actif" côté Djedje. La licence locale reste valide dans
+    // tous les cas ; `rattraper_abonnements_manquants` permet de relancer la
+    // synchronisation une fois la cause corrigée (ex: nom en doublon).
+    let mut djedje_sync_error: Option<String> = None;
+
     if let Ok(licence_uuid) = Uuid::parse_str(&abonnement.licence_id) {
         let plan_canonique = crate::models::plan_codes::normalize_plan(&abonnement.plan);
         let duree_canonique = crate::models::plan_codes::normalize_duree(&abonnement.duree);
@@ -591,14 +601,19 @@ pub async fn create_licence(
                     "stardust",
                 ).await {
                     error!("❌ Création abonnement initial (Djedje) échouée pour licence {}: {:?}", key_text, e);
+                    djedje_sync_error = Some(format!("{}", e));
                 }
             }
             _ => {
-                error!("❌ Plan/durée non normalisables ('{}'/'{}') — abonnement Djedje non créé pour {}", abonnement.plan, abonnement.duree, key_text);
+                let msg = format!("Plan/durée non reconnus ('{}'/'{}')", abonnement.plan, abonnement.duree);
+                error!("❌ {} — abonnement Djedje non créé pour {}", msg, key_text);
+                djedje_sync_error = Some(msg);
             }
         }
     } else {
-        error!("❌ licence_id/id_etablissement invalides — abonnement Djedje non créé pour {}", key_text);
+        let msg = "Identifiant de licence invalide".to_string();
+        error!("❌ {} — abonnement Djedje non créé pour {}", msg, key_text);
+        djedje_sync_error = Some(msg);
     }
 
     let jours = if let Ok(expiry) = chrono::DateTime::parse_from_rfc3339(&expires_at_str) {
@@ -606,6 +621,15 @@ pub async fn create_licence(
         (expiry - Utc::now()).num_days()
     } else {
         0
+    };
+
+    let message = if let Some(ref err) = djedje_sync_error {
+        format!(
+            "Licence créée pour {}, MAIS l'abonnement n'a pas été synchronisé avec Djedje : {}. Utilisez \"Rattraper les abonnements manquants\" une fois la cause corrigée.",
+            activation_key.school_name, err
+        )
+    } else {
+        format!("Licence et abonnement créés pour {}", activation_key.school_name)
     };
 
     Ok(json!({
@@ -618,7 +642,8 @@ pub async fn create_licence(
         "days": jours,
         "plan": activation_key.plan,
         "duree": duree,
-        "message": format!("Licence et abonnement créés pour {}", activation_key.school_name)
+        "djedje_sync_error": djedje_sync_error,
+        "message": message
     }))
 }
 

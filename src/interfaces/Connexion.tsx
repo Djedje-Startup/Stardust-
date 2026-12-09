@@ -1,5 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import type { FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { FiMail, FiLock, FiEye, FiEyeOff, FiArrowRight, FiAlertCircle } from "react-icons/fi";
 
 export interface AuthUser {
   id: number;
@@ -15,23 +17,198 @@ interface LoginProps {
   onLogin?: (user: AuthUser, passwordUsed: string) => void;
 }
 
+const FONT =
+  "'DM Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif";
+
+/* ───────────── Ciel étoilé (canvas) ─────────────
+   Étoiles qui scintillent, dérive lente, léger effet de profondeur
+   avec la souris, et une étoile filante de temps en temps. */
+
+interface Star {
+  x: number; y: number; r: number; a: number; sp: number; ph: number; z: number; glow: boolean;
+}
+
+function rng(seed: number) {
+  return () => {
+    seed |= 0;
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function Starfield() {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    const canvas = canvasRef.current;
+    if (!host || !canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let w = 0, h = 0, raf = 0;
+    let stars: Star[] = [];
+    let mx = 0, my = 0, tx = 0, ty = 0;
+    let shoot: { x: number; y: number; vx: number; vy: number; t: number; max: number } | null = null;
+    let nextShoot = -1;
+
+    const build = () => {
+      const rand = rng(7);
+      const n = Math.max(70, Math.min(280, Math.round((w * h) / 5000)));
+      stars = Array.from({ length: n }, () => {
+        const z = 0.25 + rand() * 0.75;
+        const r = 0.35 + z * z * 1.1 + (rand() < 0.04 ? 0.6 : 0);
+        return { x: rand(), y: rand(), r, a: 0.35 + rand() * 0.65, sp: 0.6 + rand() * 2.2, ph: rand() * 6.28, z, glow: r > 1.25 };
+      });
+    };
+
+    const draw = (t: number) => {
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "#ffffff";
+      for (const pass of [false, true]) {
+        ctx.shadowBlur = pass ? 10 : 0;
+        ctx.shadowColor = "rgba(255,255,255,0.9)";
+        for (const s of stars) {
+          if (s.glow !== pass) continue;
+          const px = (((s.x * w + t * 0.006 * s.z + tx * 16 * s.z) % w) + w) % w;
+          const py = s.y * h + ty * 12 * s.z;
+          ctx.globalAlpha = reduce ? s.a : s.a * (0.5 + 0.5 * Math.sin(t * 0.001 * s.sp + s.ph));
+          ctx.beginPath();
+          ctx.arc(px, py, s.r, 0, 6.2832);
+          ctx.fill();
+        }
+      }
+      ctx.shadowBlur = 0;
+      ctx.globalAlpha = 1;
+
+      if (shoot) {
+        const k = Math.sin(Math.PI * (shoot.t / shoot.max));
+        const len = 150;
+        const mag = Math.hypot(shoot.vx, shoot.vy);
+        const tailX = shoot.x - (shoot.vx / mag) * len;
+        const tailY = shoot.y - (shoot.vy / mag) * len;
+        const g = ctx.createLinearGradient(tailX, tailY, shoot.x, shoot.y);
+        g.addColorStop(0, "rgba(255,255,255,0)");
+        g.addColorStop(1, `rgba(255,255,255,${0.85 * k})`);
+        ctx.strokeStyle = g;
+        ctx.lineWidth = 1.2;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(tailX, tailY);
+        ctx.lineTo(shoot.x, shoot.y);
+        ctx.stroke();
+      }
+    };
+
+    const resize = () => {
+      const rect = host.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      w = rect.width;
+      h = rect.height;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      build();
+      draw(0);
+    };
+
+    let last = 0;
+    const tick = (now: number) => {
+      const dt = Math.min(64, now - (last || now));
+      last = now;
+      tx += (mx - tx) * 0.05;
+      ty += (my - ty) * 0.05;
+
+      if (nextShoot < 0) nextShoot = now + 2500;
+      if (!shoot && now > nextShoot) {
+        const ang = (22 + Math.random() * 16) * (Math.PI / 180);
+        shoot = {
+          x: w * (0.15 + Math.random() * 0.5),
+          y: h * (0.04 + Math.random() * 0.28),
+          vx: Math.cos(ang) * 0.55,
+          vy: Math.sin(ang) * 0.55,
+          t: 0,
+          max: 1000,
+        };
+      }
+      if (shoot) {
+        shoot.x += shoot.vx * dt;
+        shoot.y += shoot.vy * dt;
+        shoot.t += dt;
+        if (shoot.t > shoot.max) {
+          shoot = null;
+          nextShoot = now + 7000 + Math.random() * 6000;
+        }
+      }
+      draw(now);
+      raf = requestAnimationFrame(tick);
+    };
+
+    const onMove = (e: MouseEvent) => {
+      mx = (e.clientX / window.innerWidth - 0.5) * 2;
+      my = (e.clientY / window.innerHeight - 0.5) * 2;
+    };
+
+    const ro = new ResizeObserver(resize);
+    ro.observe(host);
+    resize();
+    if (!reduce) {
+      window.addEventListener("mousemove", onMove);
+      raf = requestAnimationFrame(tick);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("mousemove", onMove);
+      ro.disconnect();
+    };
+  }, []);
+
+  return (
+    <div ref={hostRef} className="absolute inset-0" aria-hidden="true">
+      <canvas ref={canvasRef} className="h-full w-full" />
+    </div>
+  );
+}
+
+// Étoiles du bouton (même ciel que l'onglet actif du menu)
+const BTN_STARS: { x: number; y: number; s: number; d: number; t: number }[] = [
+  { x: 6, y: 30, s: 1.5, d: 3.2, t: 0 },
+  { x: 14, y: 72, s: 1, d: 2.6, t: 0.8 },
+  { x: 24, y: 20, s: 1, d: 3.8, t: 1.5 },
+  { x: 33, y: 64, s: 2, d: 4.2, t: 0.3 },
+  { x: 46, y: 24, s: 1, d: 2.9, t: 2.1 },
+  { x: 58, y: 78, s: 1.5, d: 3.5, t: 1.1 },
+  { x: 68, y: 18, s: 1, d: 3.1, t: 0.5 },
+  { x: 78, y: 58, s: 2, d: 3.6, t: 2.6 },
+  { x: 88, y: 28, s: 1.5, d: 3.9, t: 1.3 },
+  { x: 95, y: 70, s: 1, d: 2.8, t: 1.7 },
+];
+
 export default function Login({ onLogin }: LoginProps) {
-  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPass, setShowPass] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [mounted, setMounted] = useState(false);
+  const emailRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const t = setTimeout(() => setMounted(true), 50);
+    const t = setTimeout(() => {
+      setMounted(true);
+      emailRef.current?.focus();
+    }, 50);
     return () => clearTimeout(t);
   }, []);
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError("");
-    if (!name.trim() || !password.trim()) {
+    if (!email.trim() || !password.trim()) {
       setError("Veuillez remplir tous les champs.");
       return;
     }
@@ -39,7 +216,7 @@ export default function Login({ onLogin }: LoginProps) {
     try {
       const result = await invoke<{ success: boolean; error?: string; user?: AuthUser }>(
         "login",
-        { request: { email: name.trim(), password } }
+        { request: { email: email.trim(), password } }
       );
       if (result.success && result.user) {
         onLogin?.(result.user, password);
@@ -53,223 +230,30 @@ export default function Login({ onLogin }: LoginProps) {
     }
   }
 
+  const field =
+    "group relative rounded-[12px] border bg-white transition-all duration-200 focus-within:border-[#111] focus-within:shadow-[0_0_0_4px_rgba(17,17,17,0.06)]";
+  const input =
+    "h-[48px] w-full border-none bg-transparent pl-11 pr-11 text-[14px] text-[#111] outline-none placeholder:text-[#A1A1AA]";
+  const icon =
+    "pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-[#A1A1AA] transition-colors duration-200 group-focus-within:text-[#111]";
+
   return (
-    <div className={`min-h-screen w-full flex font-['IBM_Plex_Sans'] bg-[#090c10] text-[#e6edf3] antialiased overflow-hidden fixed inset-0 ${mounted ? 'opacity-100' : 'opacity-0'} transition-opacity duration-400`}>
-
-      {/* ── LEFT PANEL ── */}
-      <div className="w-[52%] bg-[#0d1117] border-r border-[#21262d] relative flex flex-col overflow-hidden animate-[lnSlideL_0.7s_cubic-bezier(0.4,0,0.2,1)_0.1s_both]">
-        {/* Grid lines */}
-        <div className="absolute inset-0 pointer-events-none">
-          {Array.from({ length: 7 }).map((_, i) => (
-            <div key={i} className="absolute left-0 right-0 h-px bg-[#e6edf3] opacity-[0.035]" style={{ top: `${(i + 1) * 13}%` }} />
-          ))}
-          {Array.from({ length: 5 }).map((_, i) => (
-            <div key={i} className="absolute top-0 bottom-0 w-px bg-[#e6edf3] opacity-[0.035]" style={{ left: `${(i + 1) * 18}%` }} />
-          ))}
-        </div>
-        
-        {/* Orb */}
-        <div className="absolute -top-40 -left-24 w-[500px] h-[500px] rounded-full bg-[radial-gradient(circle,rgba(56,139,253,0.14)_0%,transparent_70%)] pointer-events-none" />
-        
-        {/* Corners */}
-        <div className="absolute top-0 left-0 w-[120px] h-[120px] border-t border-l border-[#388bfd] opacity-30" />
-        <div className="absolute bottom-0 right-0 w-20 h-20 border-b border-r border-[#3fb950] opacity-25" />
-        
-        {/* Floating elements */}
-        <div className="absolute inset-0 pointer-events-none">
-          <div className="absolute top-[22%] right-[8%] bg-[rgba(22,27,34,0.85)] border border-[#21262d] px-4 py-2.5 backdrop-blur-sm flex flex-col gap-0.5 animate-[lnFloat1_6s_ease-in-out_infinite]">
-            <span className="font-['Syne'] text-xl font-bold text-[#388bfd] leading-none">99.9%</span>
-            <span className="text-[10px] text-[#484f58] tracking-wide uppercase font-medium">Uptime garanti</span>
-          </div>
-          <div className="absolute top-[58%] right-[14%] bg-[rgba(22,27,34,0.85)] border border-[#21262d] px-4 py-2.5 backdrop-blur-sm flex flex-col gap-0.5 animate-[lnFloat2_7s_ease-in-out_1s_infinite]">
-            <span className="font-['Syne'] text-xl font-bold text-[#388bfd] leading-none">2 048</span>
-            <span className="text-[10px] text-[#484f58] tracking-wide uppercase font-medium">Établissements</span>
-          </div>
-          <div className="absolute top-[38%] right-[4%] bg-[rgba(22,27,34,0.85)] border border-[#21262d] px-4 py-2.5 backdrop-blur-sm flex flex-col gap-0.5 animate-[lnFloat3_5.5s_ease-in-out_0.5s_infinite]">
-            <div className="flex gap-1.5 mb-0.5">
-              <span className="w-2 h-2 rounded-full bg-[#3fb950] animate-[lnPulse_2s_ease-in-out_infinite]" />
-              <span className="w-2 h-2 rounded-full bg-[#388bfd] animate-[lnPulse_2s_ease-in-out_infinite_0.4s]" />
-              <span className="w-2 h-2 rounded-full bg-[#d29922] animate-[lnPulse_2s_ease-in-out_infinite_0.8s]" />
-            </div>
-            <span className="text-[10px] text-[#484f58] tracking-wide uppercase font-medium">Systèmes actifs</span>
-          </div>
-        </div>
-        
-        {/* Left content */}
-        <div className="flex-1 flex flex-col justify-center px-[72px] py-16 relative z-[2]">
-          <div className="flex items-center gap-3.5 mb-[52px]">
-            <img src="/stardustlogo.png" alt="Stardust" className="w-11 h-11 object-contain" />
-            <span className="font-['Syne'] text-2xl font-extrabold text-[#e6edf3] tracking-tighter">Stardust</span>
-          </div>
-          <div className="mb-5">
-            <div className="font-['Syne'] text-[42px] font-bold leading-[1.1] tracking-[-1.5px] text-[#e6edf3]">Plateforme de gestion</div>
-            <div className="font-['Syne'] text-[42px] font-bold leading-[1.1] tracking-[-1.5px] text-[#388bfd]">scolaire avancée.</div>
-          </div>
-          <p className="text-[13px] text-[#8b949e] leading-relaxed mb-9 font-light">
-            Administrez licences, abonnements et accès depuis<br />
-            un seul tableau de bord sécurisé.
-          </p>
-          <div className="inline-flex items-center gap-2 font-['IBM_Plex_Mono'] text-[11px] text-[#484f58] bg-[#161b22] border border-[#21262d] py-1.5 px-3 w-fit">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#3fb950] shadow-[0_0_6px_#3fb950] animate-[lnPulse_2s_ease-in-out_infinite]" />
-            v2.4.1 — Production
-          </div>
-        </div>
-        
-        <div className="h-px bg-gradient-to-r from-transparent via-[#388bfd44] to-transparent mx-[72px] mb-10 relative z-[2]" />
-      </div>
-
-      {/* ── RIGHT PANEL ── */}
-      <div className="flex-1 flex items-center justify-center p-12 bg-[#090c10] relative overflow-y-auto animate-[lnSlideR_0.7s_cubic-bezier(0.4,0,0.2,1)_0.15s_both]">
-        <div className="absolute inset-0 bg-[url('data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%20200%20200%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cfilter%20id%3D%22n%22%3E%3CfeTurbulence%20type%3D%22fractalNoise%22%20baseFrequency%3D%220.9%22%20numOctaves%3D%224%22%20stitchTiles%3D%22stitch%22%2F%3E%3C%2Ffilter%3E%3Crect%20width%3D%22100%25%22%20height%3D%22100%25%22%20filter%3D%22url(%23n)%22%20opacity%3D%220.03%22%2F%3E%3C%2Fsvg%3E')] opacity-50 pointer-events-none" />
-        
-        <div className="w-full max-w-[360px] relative z-[1]">
-          <div className="mb-9">
-            <div className="font-['IBM_Plex_Mono'] text-[10px] font-medium tracking-[2px] uppercase text-[#388bfd] mb-2.5">Espace administrateur</div>
-            <h1 className="font-['Syne'] text-[30px] font-bold tracking-[-1px] text-[#e6edf3] leading-none mb-2">Connexion</h1>
-            <p className="text-[13px] text-[#484f58] font-light">Accès réservé aux comptes autorisés.</p>
-          </div>
-          
-          <form onSubmit={handleSubmit} className="flex flex-col gap-5" noValidate>
-            <div className="flex flex-col gap-2">
-              <label htmlFor="ln-name" className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.8px] uppercase text-[#484f58]">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"/>
-                </svg>
-                Email
-              </label>
-              <div className={`relative bg-[#0d1117] border transition-colors duration-200 ${name ? 'border-[#30363d]' : 'border-[#21262d]'} focus-within:border-[#388bfd]`}>
-                <input
-                  id="ln-name"
-                  type="email"
-                  autoComplete="username"
-                  placeholder="vous@stardust.com"
-                  value={name}
-                  onChange={(e) => { setName(e.target.value); setError(""); }}
-                  className="w-full bg-transparent border-none outline-none py-3 pr-11 pl-3.5 font-['IBM_Plex_Mono'] text-[13px] text-[#e6edf3] placeholder:text-[#30363d]"
-                />
-                <div className="absolute -bottom-px left-0 h-0.5 w-0 bg-[#388bfd] transition-all duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] group-focus-within:w-full" />
-              </div>
-            </div>
-            
-            <div className="flex flex-col gap-2">
-              <label htmlFor="ln-pass" className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.8px] uppercase text-[#484f58]">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="3" y="11" width="18" height="11" rx="0" ry="0"/>
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-                </svg>
-                Mot de passe
-              </label>
-              <div className={`relative bg-[#0d1117] border transition-colors duration-200 ${password ? 'border-[#30363d]' : 'border-[#21262d]'} focus-within:border-[#388bfd]`}>
-                <input
-                  id="ln-pass"
-                  type={showPass ? "text" : "password"}
-                  autoComplete="current-password"
-                  placeholder="••••••••••"
-                  value={password}
-                  onChange={(e) => { setPassword(e.target.value); setError(""); }}
-                  className="w-full bg-transparent border-none outline-none py-3 pr-11 pl-3.5 font-['IBM_Plex_Mono'] text-[13px] text-[#e6edf3] placeholder:text-[#30363d]"
-                />
-                <button
-                  type="button"
-                  className="absolute right-0 top-0 bottom-0 w-11 flex items-center justify-center bg-transparent border-none text-[#484f58] cursor-pointer transition-colors duration-150 hover:text-[#8b949e]"
-                  onClick={() => setShowPass((v) => !v)}
-                  tabIndex={-1}
-                  aria-label={showPass ? "Masquer" : "Afficher"}
-                >
-                  {showPass ? (
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24M1 1l22 22"/>
-                    </svg>
-                  ) : (
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
-                    </svg>
-                  )}
-                </button>
-                <div className="absolute -bottom-px left-0 h-0.5 w-0 bg-[#388bfd] transition-all duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] group-focus-within:w-full" />
-              </div>
-            </div>
-            
-            <div className="flex items-center justify-between">
-              <label className="flex items-center gap-2 text-xs text-[#484f58] cursor-pointer select-none transition-colors duration-150 hover:text-[#8b949e]">
-                <div className="relative">
-                  <input type="checkbox" className="absolute opacity-0 w-0 h-0" />
-                  <div className="w-[15px] h-[15px] bg-[#090c10] border border-[#21262d] flex items-center justify-center transition-all duration-150 cursor-pointer peer-checked:bg-[#388bfd] peer-checked:border-[#388bfd]">
-                    <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" className="opacity-0 peer-checked:opacity-100">
-                      <path d="M20 6L9 17l-5-5"/>
-                    </svg>
-                  </div>
-                </div>
-                <span>Se souvenir de moi</span>
-              </label>
-              <button type="button" className="text-xs text-[#484f58] bg-none border-none cursor-pointer transition-colors duration-150 p-0 font-['IBM_Plex_Sans'] hover:text-[#388bfd]">
-                Mot de passe oublié ?
-              </button>
-            </div>
-            
-            {error && (
-              <div className="flex items-center gap-1.5 text-xs text-[#f85149] bg-[rgba(248,81,73,0.06)] border border-[rgba(248,81,73,0.25)] py-2.5 px-3 animate-[lnShake_0.4s_cubic-bezier(0.36,0.07,0.19,0.97)]">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>
-                </svg>
-                {error}
-              </div>
-            )}
-            
-            <button
-              type="submit"
-              className={`h-12 bg-[#388bfd] border-none text-white font-['IBM_Plex_Sans'] text-[13px] font-semibold tracking-[0.3px] cursor-pointer flex items-center justify-center gap-2.5 transition-all duration-200 relative overflow-hidden mt-1 w-full hover:bg-[#58a6ff] hover:-translate-y-px active:translate-y-0 disabled:opacity-70 disabled:cursor-not-allowed ${loading ? 'opacity-70 cursor-not-allowed' : ''}`}
-              disabled={loading}
-            >
-              <div className="absolute inset-0 bg-gradient-to-br from-white/10 to-transparent pointer-events-none" />
-              {loading ? (
-                <span className="w-[18px] h-[18px] border-2 border-white/30 border-t-white rounded-full animate-[lnSpin_0.7s_linear_infinite]" />
-              ) : (
-                <>
-                  <span>Se connecter</span>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M5 12h14M12 5l7 7-7 7"/>
-                  </svg>
-                </>
-              )}
-            </button>
-          </form>
-          
-          <div className="flex items-center gap-1.5 mt-5 font-['IBM_Plex_Mono'] text-[10px] text-[#30363d] justify-center">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-            </svg>
-            Connexion chiffrée TLS 1.3 · Session sécurisée
-          </div>
-        </div>
-      </div>
-
+    <div
+      className={`fixed inset-0 flex gap-3 bg-[#F4F4F1] p-3 text-[#111] antialiased transition-opacity duration-500 max-[900px]:flex-col ${
+        mounted ? "opacity-100" : "opacity-0"
+      }`}
+      style={{ fontFamily: FONT }}
+    >
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500&family=IBM+Plex+Sans:wght@300;400;500;600&family=Syne:wght@700;800&display=swap');
-        
-        @keyframes lnSlideL {
-          from { opacity: 0; transform: translateX(-24px); }
-          to { opacity: 1; transform: translateX(0); }
-        }
-        @keyframes lnSlideR {
-          from { opacity: 0; transform: translateX(24px); }
-          to { opacity: 1; transform: translateX(0); }
-        }
-        @keyframes lnFloat1 {
-          0%, 100% { transform: translateY(0); }
-          50% { transform: translateY(-8px); }
-        }
-        @keyframes lnFloat2 {
-          0%, 100% { transform: translateY(0); }
-          50% { transform: translateY(6px); }
-        }
-        @keyframes lnFloat3 {
-          0%, 100% { transform: translateY(0); }
-          50% { transform: translateY(-5px); }
-        }
-        @keyframes lnPulse {
-          0%, 100% { opacity: 1; }
-          50% { opacity: 0.4; }
+        @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&display=swap');
+
+        button, input { font-family: inherit; }
+        @keyframes lnReveal { from { transform: translateY(108%); } to { transform: translateY(0); } }
+        @keyframes lnRise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+        @keyframes lnFade { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes lnTwinkle {
+          0%, 100% { opacity: 0.12; transform: scale(0.7); }
+          50%      { opacity: 1;    transform: scale(1.3); }
         }
         @keyframes lnShake {
           10%, 90% { transform: translateX(-2px); }
@@ -277,10 +261,159 @@ export default function Login({ onLogin }: LoginProps) {
           30%, 50%, 70% { transform: translateX(-3px); }
           40%, 60% { transform: translateX(3px); }
         }
-        @keyframes lnSpin {
-          to { transform: rotate(360deg); }
+        @keyframes lnSpin { to { transform: rotate(360deg); } }
+        .ln-line  { display: block; animation: lnReveal 1s cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .ln-rise  { animation: lnRise 0.8s cubic-bezier(0.22, 1, 0.36, 1) both; }
+        .ln-fade  { animation: lnFade 1.4s ease both; }
+        input:-webkit-autofill { -webkit-box-shadow: 0 0 0 40px #fff inset; -webkit-text-fill-color: #111; }
+        @media (prefers-reduced-motion: reduce) {
+          .ln-line, .ln-rise, .ln-fade, .ln-star { animation: none !important; }
         }
       `}</style>
+
+      {/* ── Ciel étoilé ── */}
+      <section
+        className="relative flex-[1.2] overflow-hidden rounded-[22px] max-[900px]:h-[168px] max-[900px]:flex-none"
+        style={{ background: "radial-gradient(120% 90% at 18% 0%, #171717 0%, #080808 55%, #030303 100%)" }}
+      >
+        {/* Voie lactée très discrète */}
+        <div
+          className="pointer-events-none absolute -left-1/4 top-[28%] h-[40%] w-[150%] -rotate-[24deg] blur-2xl"
+          style={{ background: "radial-gradient(ellipse at center, rgba(255,255,255,0.085), transparent 65%)" }}
+          aria-hidden="true"
+        />
+        <div className="ln-fade absolute inset-0" style={{ animationDelay: "0.2s" }}>
+          <Starfield />
+        </div>
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[55%] bg-gradient-to-t from-black/70 to-transparent max-[900px]:hidden" />
+
+        <div className="absolute left-9 top-8 flex items-center gap-3 max-[900px]:left-6 max-[900px]:top-6">
+          <img
+            src="/stardustlogo.png"
+            alt=""
+            className="h-8 w-8 object-contain"
+            style={{ filter: "brightness(0) invert(1)" }}
+          />
+          <span className="text-[18px] font-semibold tracking-[-0.02em] text-white">Stardust</span>
+        </div>
+
+        <div className="absolute bottom-11 left-10 right-10 max-[900px]:hidden">
+          <h2 className="text-[clamp(30px,3.6vw,52px)] font-medium leading-[1.06] tracking-[-0.035em] text-white">
+            <span className="block overflow-hidden pb-[0.08em]">
+              <span className="ln-line" style={{ animationDelay: "0.35s" }}>Tout votre parc scolaire,</span>
+            </span>
+            <span className="block overflow-hidden pb-[0.08em]">
+              <span className="ln-line" style={{ animationDelay: "0.5s" }}>sous un seul ciel.</span>
+            </span>
+          </h2>
+          <p className="ln-rise mt-5 max-w-[380px] text-[14px] leading-relaxed text-white/55" style={{ animationDelay: "0.9s" }}>
+            Licences, abonnements et accès, réunis dans un seul tableau de bord.
+          </p>
+        </div>
+      </section>
+
+      {/* ── Formulaire ── */}
+      <section className="relative flex flex-1 items-center justify-center overflow-y-auto px-6 py-10">
+        <div className="ln-rise w-full max-w-[380px]" style={{ animationDelay: "0.45s" }}>
+          <h1 className="text-[32px] font-semibold leading-none tracking-[-0.035em]">Connexion</h1>
+          <p className="mt-3 text-[14px] text-[#71717A]">Accès réservé aux comptes autorisés.</p>
+
+          <form onSubmit={handleSubmit} className="mt-9 flex flex-col gap-5" noValidate>
+            <div>
+              <label htmlFor="ln-email" className="mb-2 block text-[13px] font-medium text-[#111]">
+                Email
+              </label>
+              <div className={`${field} ${error ? "border-[#111]" : "border-[#E7E7E4]"}`}>
+                <FiMail size={16} className={icon} />
+                <input
+                  ref={emailRef}
+                  id="ln-email"
+                  type="email"
+                  autoComplete="username"
+                  placeholder="vous@stardust.com"
+                  value={email}
+                  onChange={(e) => { setEmail(e.target.value); setError(""); }}
+                  className={input}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="ln-pass" className="mb-2 block text-[13px] font-medium text-[#111]">
+                Mot de passe
+              </label>
+              <div className={`${field} ${error ? "border-[#111]" : "border-[#E7E7E4]"}`}>
+                <FiLock size={16} className={icon} />
+                <input
+                  id="ln-pass"
+                  type={showPass ? "text" : "password"}
+                  autoComplete="current-password"
+                  placeholder="••••••••••"
+                  value={password}
+                  onChange={(e) => { setPassword(e.target.value); setError(""); }}
+                  className={input}
+                />
+                <button
+                  type="button"
+                  className="absolute bottom-0 right-0 top-0 flex w-12 cursor-pointer items-center justify-center rounded-r-[12px] border-none bg-transparent text-[#A1A1AA] transition-colors duration-150 hover:text-[#111]"
+                  onClick={() => setShowPass((v) => !v)}
+                  tabIndex={-1}
+                  aria-label={showPass ? "Masquer le mot de passe" : "Afficher le mot de passe"}
+                >
+                  {showPass ? <FiEyeOff size={16} /> : <FiEye size={16} />}
+                </button>
+              </div>
+            </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-[12px] border border-[#111] bg-white px-3.5 py-3 text-[13px] leading-snug text-[#111] animate-[lnShake_0.4s_cubic-bezier(0.36,0.07,0.19,0.97)]"
+              >
+                <FiAlertCircle size={15} className="mt-px shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="group relative mt-1 flex h-[50px] w-full cursor-pointer items-center justify-center overflow-hidden rounded-[12px] border-none text-[14px] font-semibold text-white transition-all duration-200 hover:shadow-[0_10px_28px_-10px_rgba(0,0,0,0.55)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#111] focus-visible:ring-offset-2 focus-visible:ring-offset-[#F4F4F1] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-80"
+              style={{ background: "linear-gradient(180deg, #1B1B1B 0%, #0A0A0A 100%)" }}
+            >
+              <span className="pointer-events-none absolute inset-0" aria-hidden="true">
+                {BTN_STARS.map((st, i) => (
+                  <span
+                    key={i}
+                    className="ln-star absolute rounded-full bg-white"
+                    style={{
+                      left: `${st.x}%`,
+                      top: `${st.y}%`,
+                      width: st.s,
+                      height: st.s,
+                      boxShadow: st.s >= 2 ? "0 0 4px 1px rgba(255,255,255,0.7)" : undefined,
+                      animation: `lnTwinkle ${st.d}s ease-in-out ${st.t}s infinite`,
+                    }}
+                  />
+                ))}
+              </span>
+              <span className="relative z-[1] flex items-center gap-2">
+                {loading ? (
+                  <>
+                    <span className="h-[16px] w-[16px] animate-[lnSpin_0.7s_linear_infinite] rounded-full border-2 border-white/30 border-t-white" />
+                    Connexion…
+                  </>
+                ) : (
+                  <>
+                    Se connecter
+                    <FiArrowRight size={16} className="transition-transform duration-200 group-hover:translate-x-0.5" />
+                  </>
+                )}
+              </span>
+            </button>
+          </form>
+        </div>
+      </section>
     </div>
   );
 }
