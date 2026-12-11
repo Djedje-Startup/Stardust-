@@ -20,6 +20,11 @@ use stardust_contrat::erreur::CodeErreur;
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
+/// id, organisation, type, hachage du mot de passe, actif, version des permissions, secondes de verrou restantes.
+type LigneConnexion = (Uuid, Option<Uuid>, String, String, bool, i64, Option<i64>);
+/// secret TOTP chiffré, dernier pas utilisé, actif, secondes de verrou restantes, version des permissions.
+type LigneDeuxFacteurs = (Option<Vec<u8>>, i64, bool, Option<i64>, i64);
+
 /// Durée de vie du jeton d'accès (15 min).
 pub const DUREE_ACCES: i64 = 15 * 60;
 /// Durée de validité d'un défi de second facteur (dans la fenêtre anti-rejeu).
@@ -58,7 +63,7 @@ pub fn valider_mot_de_passe(mdp: &str) -> Resultat<()> {
         "administrateur", "motdepasse1234", "000000000000", "111111111111", "azerty123456",
     ];
     let n = mdp.chars().count();
-    if n < 12 || n > 256 || COURANTS.contains(&mdp.to_lowercase().as_str()) {
+    if !(12..=256).contains(&n) || COURANTS.contains(&mdp.to_lowercase().as_str()) {
         return Err(ErreurApi::new(
             CodeErreur::Validation,
             "Le mot de passe doit compter au moins 12 caractères et ne pas être un mot de passe courant.",
@@ -194,7 +199,7 @@ pub async fn connexion(
     etat.limiter("connexion_compte", &email, etat.cfg.limites.connexion_compte)?;
     let preuve: Option<PreuveDpop> = preuve_optionnelle(&etat, &entetes, &methode, &uri)?;
     let mut tx = etat.pool.begin().await?;
-    let ligne: Option<(Uuid, Option<Uuid>, String, String, bool, i64, Option<i64>)> = sqlx::query_as(
+    let ligne: Option<LigneConnexion> = sqlx::query_as(
         "SELECT id, organisation_id, typ, hache_mdp, actif, version_perm,
                 CASE WHEN verrou_jusqu > now() THEN ceil(extract(epoch FROM verrou_jusqu - now()))::bigint END
            FROM plateforme.personne WHERE email = $1 FOR UPDATE",
@@ -298,7 +303,7 @@ pub async fn deux_facteurs(
     etat.limiter("connexion_compte", &r.sub, etat.cfg.limites.connexion_compte)?;
     let personne_id = Uuid::parse_str(&r.sub).map_err(|_| ErreurApi::auth())?;
     let mut tx = etat.pool.begin().await?;
-    let ligne: Option<(Option<Vec<u8>>, i64, bool, Option<i64>, i64)> = sqlx::query_as(
+    let ligne: Option<LigneDeuxFacteurs> = sqlx::query_as(
         "SELECT totp_secret_chiffre, totp_dernier_pas, actif,
                 CASE WHEN verrou_jusqu > now() THEN ceil(extract(epoch FROM verrou_jusqu - now()))::bigint END,
                 version_perm

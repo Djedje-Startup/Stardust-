@@ -24,7 +24,12 @@ fn suffixe(cle_normalisee: &str) -> String {
     cle_normalisee[cle_normalisee.len() - 4..].to_string()
 }
 
+/// licence, organisation, appareil, jkt, modules, expiration.
+type LigneReactivation = (Uuid, Uuid, Uuid, String, Vec<String>, DateTime<Utc>);
+
 /// Signe le jeton de licence d'un appareil.
+// Un argument par revendication signée du jeton (spécification 7.3).
+#[allow(clippy::too_many_arguments)]
 pub fn jeton_licence(
     etat: &Etat,
     licence_id: Uuid,
@@ -229,7 +234,7 @@ async fn reactiver_ou_refuser(
     cle_publique: &[u8],
     empreinte_materielle: &[u8],
 ) -> Resultat<(StatusCode, Json<ReponseActivation>)> {
-    let ligne: Option<(Uuid, Uuid, Uuid, String, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
+    let ligne: Option<LigneReactivation> = sqlx::query_as(
         "SELECT l.id, a.organisation_id, a.id, a.jkt, l.modules, l.expire_le
            FROM plateforme.licence l JOIN plateforme.appareil a ON a.licence_id = l.id
           WHERE l.cle_empreinte = $1 AND a.cle_publique = $2 AND a.empreinte_materielle = $3
