@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use stardust_contrat::licence::cle;
 use stardust_server::v1::crypto::{self, Signataire};
 use stardust_server::v1::sync::{Registre, RegleConflit};
+use stardust_server::v1::recuperation::ExpediteurMemoire;
 use stardust_server::v1::{routeur, Config, Etat, Limites};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -32,6 +33,7 @@ async fn etat_avec(limites: Limites) -> Arc<Etat> {
         cle_hmac_licences: crypto::aleatoire::<32>().to_vec(),
         cle_chiffrement: crypto::aleatoire::<32>().to_vec(),
         limites,
+        expediteur: Arc::new(ExpediteurMemoire::default()),
         registre: Registre::default()
             .declarer("essai.saisie", RegleConflit::LocalGagne)
             .declarer("essai.reference", RegleConflit::ServeurGagne),
@@ -598,4 +600,71 @@ async fn seules_les_offres_publiques_sont_listees() {
     assert!(codes.contains(&publique.as_str()) && !codes.contains(&privee.as_str()));
     let o = r["elements"].as_array().unwrap().iter().find(|o| o["code"] == publique.as_str()).unwrap();
     assert_eq!(o["prix"], json!({ "valeur": "125000.00", "devise": "XAF" }));
+}
+
+// ------------------------------------------------------------------ 7.2
+
+#[tokio::test]
+async fn recuperation_de_compte_complete_et_sure() {
+    let expediteur = Arc::new(ExpediteurMemoire::default());
+    let base = etat().await;
+    let e = Etat::new(base.pool.clone(), Config {
+        url_publique: URL.into(),
+        cle_jetons: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
+        cle_licences: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
+        cle_hmac_licences: crypto::aleatoire::<32>().to_vec(),
+        cle_chiffrement: crypto::aleatoire::<32>().to_vec(),
+        limites: Limites::default(),
+        expediteur: expediteur.clone(),
+        registre: Registre::default(),
+    });
+    let courriel = email();
+    let (_, r) = activer(&e, &Appareil::nouveau(), &licence(&e, "ok").await, &courriel).await;
+    let rafraichissement = r["jetons"]["jeton_rafraichissement"].as_str().unwrap().to_string();
+
+    // même réponse, compte existant ou non ; un seul code envoyé
+    let (s1, _) = appel(&e, "POST", "/api/v1/recuperation/demarrer", Some(json!({ "email": courriel })), &[]).await;
+    let (s2, _) = appel(&e, "POST", "/api/v1/recuperation/demarrer", Some(json!({ "email": email() })), &[]).await;
+    assert_eq!((s1, s2), (StatusCode::ACCEPTED, StatusCode::ACCEPTED));
+    let code = { let v = expediteur.0.lock().unwrap(); assert_eq!(v.len(), 1); v[0].1.clone() };
+
+    // mauvais code puis bon code
+    let pv = "/api/v1/recuperation/verifier";
+    assert_eq!(appel(&e, "POST", pv, Some(json!({ "email": courriel, "code": "999999x" })), &[]).await.0, StatusCode::UNAUTHORIZED);
+    let (s, r) = appel(&e, "POST", pv, Some(json!({ "email": courriel, "code": code })), &[]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let jeton = r["jeton_recuperation"].as_str().unwrap().to_string();
+    // le code ne sert qu'une fois
+    assert_eq!(appel(&e, "POST", pv, Some(json!({ "email": courriel, "code": code })), &[]).await.0, StatusCode::UNAUTHORIZED);
+
+    let pt = "/api/v1/recuperation/terminer";
+    let (s, _) = appel(&e, "POST", pt, Some(json!({ "jeton_recuperation": jeton, "nouveau_mot_de_passe": "court" })), &[]).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let nouveau = "un tout nouveau mot de passe";
+    assert_eq!(appel(&e, "POST", pt, Some(json!({ "jeton_recuperation": jeton, "nouveau_mot_de_passe": nouveau })), &[]).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(appel(&e, "POST", pt, Some(json!({ "jeton_recuperation": jeton, "nouveau_mot_de_passe": nouveau })), &[]).await.0, StatusCode::UNAUTHORIZED, "jeton à usage unique");
+    // anciennes sessions révoquées ; nouveau mot de passe actif, ancien refusé
+    assert_eq!(appel(&e, "POST", "/api/v1/auth/rafraichir", Some(json!({ "jeton_rafraichissement": rafraichissement })), &[]).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(connecter(&e, &courriel).await.0, StatusCode::UNAUTHORIZED);
+    let (s, _) = appel(&e, "POST", "/api/v1/auth/connexion", Some(json!({ "email": courriel, "mot_de_passe": nouveau })), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn un_compte_plateforme_ne_peut_pas_etre_recupere() {
+    let expediteur = Arc::new(ExpediteurMemoire::default());
+    let base = etat().await;
+    let e = Etat::new(base.pool.clone(), Config {
+        url_publique: URL.into(),
+        cle_jetons: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
+        cle_licences: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
+        cle_hmac_licences: crypto::aleatoire::<32>().to_vec(),
+        cle_chiffrement: base.cfg.cle_chiffrement.clone(),
+        limites: Limites::default(),
+        expediteur: expediteur.clone(),
+        registre: Registre::default(),
+    });
+    let (courriel, _) = admin_plateforme(&e).await;
+    assert_eq!(appel(&e, "POST", "/api/v1/recuperation/demarrer", Some(json!({ "email": courriel })), &[]).await.0, StatusCode::ACCEPTED);
+    assert!(expediteur.0.lock().unwrap().is_empty(), "aucun code pour un compte plateforme");
 }

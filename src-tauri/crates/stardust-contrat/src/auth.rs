@@ -135,3 +135,33 @@ pub struct DemandeDeuxFacteurs {
     pub defi: String,
     pub code: String,
 }
+
+/// `POST /recuperation/demarrer` — réponse identique que le compte existe ou non.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DemandeRecuperation {
+    pub email: String,
+}
+
+/// `POST /recuperation/verifier`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationRecuperation {
+    pub email: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JetonRecuperation {
+    pub jeton_recuperation: String,
+    pub expire_dans: u64,
+}
+
+/// `POST /recuperation/terminer`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinRecuperation {
+    pub jeton_recuperation: String,
+    pub nouveau_mot_de_passe: String,
+}

@@ -11,6 +11,7 @@ pub mod erreur;
 pub mod licence;
 pub mod permission;
 pub mod principal;
+pub mod recuperation;
 pub mod sync;
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request};
@@ -37,6 +38,8 @@ pub struct Config {
     pub cle_chiffrement: Vec<u8>,
     pub registre: sync::Registre,
     pub limites: Limites,
+    /// Fournisseur d'envoi des codes de récupération.
+    pub expediteur: Arc<dyn recuperation::Expediteur>,
 }
 
 /// Plafond : au plus `max` requêtes par `fenetre` secondes.
@@ -139,6 +142,8 @@ impl Etat {
             cle_chiffrement,
             registre,
             limites: Limites::production(),
+            // Aucun fournisseur choisi pour l'instant (décision du propriétaire, D-14).
+            expediteur: Arc::new(recuperation::ExpediteurAbsent),
         })
     }
 }
@@ -167,6 +172,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/api/v1/auth/rafraichir", "avant_session"),
     ("POST", "/api/v1/auth/deconnexion", "utilisateur"),
     ("GET", "/api/v1/auth/moi", "utilisateur"),
+    ("POST", "/api/v1/recuperation/demarrer", "avant_session"),
+    ("POST", "/api/v1/recuperation/verifier", "avant_session"),
+    ("POST", "/api/v1/recuperation/terminer", "avant_session"),
     ("POST", "/api/v1/licences/activer", "avant_session"),
     ("POST", "/api/v1/licences/jeton", "appareil"),
     ("GET", "/api/v1/licences/revocations", "appareil"),
@@ -186,6 +194,9 @@ pub fn routeur(etat: Arc<Etat>) -> Router {
         .route("/auth/rafraichir", post(auth::rafraichir))
         .route("/auth/deconnexion", post(auth::deconnexion))
         .route("/auth/moi", get(auth::moi))
+        .route("/recuperation/demarrer", post(recuperation::demarrer))
+        .route("/recuperation/verifier", post(recuperation::verifier))
+        .route("/recuperation/terminer", post(recuperation::terminer))
         .route("/licences/activer", post(licence::activer))
         .route("/licences/jeton", post(licence::renouveler))
         .route("/licences/revocations", get(appareil::revocations))
