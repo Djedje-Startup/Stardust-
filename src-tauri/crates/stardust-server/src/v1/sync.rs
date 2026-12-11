@@ -60,6 +60,94 @@ pub struct Parent {
     pub entite: String,
 }
 
+/// Type d'une colonne dans le contrat (D-17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeColonne {
+    Entier,
+    Nombre,
+    Booleen,
+    Texte,
+    Date,
+    Octets,
+    Libre,
+}
+
+/// Colonne déclarée : le serveur refuse tout champ hors de cette liste,
+/// tout type faux, toute valeur hors de `valeurs`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Colonne {
+    pub nom: String,
+    #[serde(rename = "type")]
+    pub type_: TypeColonne,
+    pub obligatoire: bool,
+    #[serde(default)]
+    pub valeurs: Option<Vec<Value>>,
+}
+
+/// Taille maximale d'une ligne reçue (JSON sérialisé). Les fichiers passent
+/// par `/fichiers`, jamais dans une ligne.
+pub const TAILLE_MAX_LIGNE: usize = 256 * 1024;
+
+fn type_conforme(t: TypeColonne, v: &Value) -> bool {
+    match t {
+        TypeColonne::Entier => v.is_i64() || v.is_u64(),
+        TypeColonne::Nombre => v.is_number(),
+        TypeColonne::Booleen => v.is_boolean() || matches!(v.as_i64(), Some(0 | 1)),
+        TypeColonne::Texte => v.is_string(),
+        TypeColonne::Date => v.is_string() || v.is_number(),
+        TypeColonne::Octets => v.as_object().is_some_and(|o| {
+            o.len() == 1 && o.get("$octets").and_then(Value::as_str).is_some_and(|b| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.decode(b).is_ok()
+            })
+        }),
+        // valeur simple, ou octets encodés ; jamais un tableau ni un objet quelconque
+        TypeColonne::Libre => !v.is_array() && (!v.is_object() || type_conforme(TypeColonne::Octets, v)),
+    }
+}
+
+/// Contrôle d'une ligne reçue contre la déclaration. `None` = conforme.
+pub fn verifier_donnees(e: &EntiteDeclaree, donnees: &Value, suppression: bool) -> Option<String> {
+    let Some(o) = donnees.as_object() else { return Some("Les données doivent être un objet.".into()) };
+    if e.colonnes.is_empty() {
+        return None; // entité déclarée sans schéma (tests du serveur)
+    }
+    if donnees.to_string().len() > TAILLE_MAX_LIGNE {
+        return Some("Ligne trop volumineuse.".into());
+    }
+    for k in o.keys() {
+        if !e.colonnes.iter().any(|c| &c.nom == k) {
+            return Some(format!("Champ inconnu : {k}."));
+        }
+    }
+    if suppression {
+        return None; // seule la clé voyage
+    }
+    for c in &e.colonnes {
+        match o.get(&c.nom) {
+            None | Some(Value::Null) => {
+                if c.obligatoire {
+                    return Some(format!("Champ obligatoire absent : {}.", c.nom));
+                }
+            }
+            Some(v) => {
+                if !type_conforme(c.type_, v) {
+                    return Some(format!("Type invalide pour {}.", c.nom));
+                }
+                if let Some(vals) = &c.valeurs {
+                    let ok = vals.iter().any(|p| p == v || (p.as_i64().is_some() && p.as_i64() == v.as_bool().map(i64::from)));
+                    if !ok {
+                        return Some(format!("Valeur non permise pour {}.", c.nom));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Déclaration d'une entité (9.4) : nom, règle de conflit, parents,
 /// permissions de lecture et d'écriture.
 #[derive(Debug, Clone, Deserialize)]
@@ -71,11 +159,14 @@ pub struct EntiteDeclaree {
     pub parents: Vec<Parent>,
     pub lecture: Permission,
     pub ecriture: Permission,
+    /// D-17 : schéma des colonnes, contrôlé à la réception.
+    #[serde(default)]
+    pub colonnes: Vec<Colonne>,
 }
 
 impl EntiteDeclaree {
     pub fn new(nom: &str, regle: RegleConflit, lecture: (&str, &str), ecriture: (&str, &str)) -> Self {
-        Self { nom: nom.into(), regle, parents: Vec::new(), lecture: Permission::new(lecture.0, lecture.1), ecriture: Permission::new(ecriture.0, ecriture.1) }
+        Self { nom: nom.into(), regle, parents: Vec::new(), lecture: Permission::new(lecture.0, lecture.1), ecriture: Permission::new(ecriture.0, ecriture.1), colonnes: Vec::new() }
     }
     pub fn parent(mut self, champ: &str, entite: &str) -> Self {
         self.parents.push(Parent { champ: champ.into(), entite: entite.into() });
@@ -283,8 +374,8 @@ async fn appliquer(
             json!({ "appareil_id": a.appareil_id, "entite": op.entite, "op_id": op.op_id })).await.map_err(|_| sqlx::Error::PoolClosed)?;
         return Ok(rejet(op, "organisation_incoherente", "Donnée d'une autre organisation."));
     }
-    if !op.donnees.is_object() {
-        return Ok(rejet(op, "requete_invalide", "Les données doivent être un objet."));
+    if let Some(raison) = verifier_donnees(declaree, &op.donnees, op.operation == NatureOperation::Suppression) {
+        return Ok(rejet(op, "donnees_invalides", &raison));
     }
     // Parents : un enfant dont le parent n'est pas encore reçu est différé
     // (renvoyé au lot suivant, jamais perdu).
@@ -501,5 +592,44 @@ mod tests_registre_djedje {
         };
         let r = super::Registre::depuis_json(&texte).expect("registre DjeDje valide");
         assert!(r.entites().count() > 300);
+        assert!(r.entites().all(|e| !e.colonnes.is_empty()), "toute entité DjeDje porte son schéma");
+    }
+
+    /// D-17 : un client modifié ne peut pas écrire une ligne incohérente.
+    #[test]
+    fn une_ligne_non_conforme_est_refusee() {
+        use super::verifier_donnees;
+        use serde_json::json;
+        let chemin = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../../Djedje-Logiciel/Djedje-Logiciel/src-tauri/sync/registre_entites.json");
+        let Ok(texte) = std::fs::read_to_string(chemin) else { return };
+        let r = super::Registre::depuis_json(&texte).unwrap();
+        let salle = r.entites().find(|e| e.nom == "Salle").unwrap();
+        let bonne = json!({ "id_salle": "s", "id_etablissement": "o", "id_campus": "c", "nom_salle": "A1", "capacite": 30,
+            "type_salle": "COURS", "disponible": 1, "synced": 0, "acces_handicape": 0, "row_version": 2, "dimension": 12.5 });
+        assert_eq!(verifier_donnees(salle, &bonne, false), None);
+        let avec = |k: &str, v: serde_json::Value| { let mut b = bonne.clone(); b[k] = v; b };
+        let sans = |k: &str| { let mut b = bonne.clone(); b.as_object_mut().unwrap().remove(k); b };
+        for (cas, ligne) in [
+            ("champ inconnu", avec("pirate", json!(1))),
+            ("type faux", avec("capacite", json!("trente"))),
+            ("nombre au lieu d'entier", avec("capacite", json!(30.5))),
+            ("valeur hors liste", avec("type_salle", json!("PISCINE"))),
+            ("obligatoire nul", avec("nom_salle", serde_json::Value::Null)),
+            ("obligatoire absent", sans("id_campus")),
+            ("tableau", avec("notes", json!(["x"]))),
+            ("objet", avec("notes", json!({ "a": 1 }))),
+            ("trop volumineux", avec("notes", json!("x".repeat(super::TAILLE_MAX_LIGNE)))),
+        ] {
+            assert!(verifier_donnees(salle, &ligne, false).is_some(), "accepté à tort : {cas}");
+        }
+        // suppression : seule la clé ; un champ inconnu reste refusé
+        assert_eq!(verifier_donnees(salle, &json!({ "id_salle": "s" }), true), None);
+        assert!(verifier_donnees(salle, &json!({ "pirate": "s" }), true).is_some());
+        // octets : base64 valide exigé
+        let etab = r.entites().find(|e| e.colonnes.iter().any(|c| c.type_ == super::TypeColonne::Octets)).unwrap();
+        let col = etab.colonnes.iter().find(|c| c.type_ == super::TypeColonne::Octets).unwrap();
+        assert!(super::type_conforme(col.type_, &json!({ "$octets": "AAEC" })));
+        assert!(!super::type_conforme(col.type_, &json!({ "$octets": "%%%" })));
+        assert!(!super::type_conforme(col.type_, &json!("AAEC")));
     }
 }
