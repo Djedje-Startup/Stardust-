@@ -3,6 +3,8 @@
 //!   stardust_v1                              démarre le serveur
 //!   stardust_v1 generer-cles <fichier.env>   ajoute des clés NEUVES au fichier (jamais affichées)
 //!   stardust_v1 creer-admin-plateforme <email> <nom>   mot de passe lu sur l'entrée standard
+//!   stardust_v1 cle-publique-licences <environnement>  clé PUBLIQUE de licence, à livrer
+//!                                            avec DjeDje (cles/licences.json) ; rien de secret
 //!
 //! Variables : DATABASE_URL_V1_APP, STARDUST_URL_PUBLIQUE, STARDUST_CLE_JETONS,
 //! STARDUST_CLE_LICENCES, STARDUST_CLE_HMAC_LICENCES, [STARDUST_ADRESSE],
@@ -43,6 +45,14 @@ async fn main() {
                 }
             }
             println!("clés ajoutées à {chemin} : {ajoutees:?}");
+        }
+        Some("cle-publique-licences") => {
+            let environnement = args.get(2).unwrap_or_else(|| quitter("usage : cle-publique-licences <developpement|production>"));
+            let pkcs8 = std::env::var("STARDUST_CLE_LICENCES").unwrap_or_else(|_| quitter("variable STARDUST_CLE_LICENCES absente"));
+            let pkcs8 = crypto::de_b64(pkcs8.trim()).unwrap_or_else(|| quitter("STARDUST_CLE_LICENCES : base64url attendu"));
+            let s = crypto::Signataire::depuis_pkcs8(&pkcs8).unwrap_or_else(|e| quitter(&e));
+            // Partie PUBLIQUE seulement.
+            println!("{}", serde_json::json!({ "kid": s.kid(), "x": crypto::b64(s.publique()), "environnement": environnement }));
         }
         Some("creer-admin-plateforme") => {
             let (Some(email), Some(nom)) = (args.get(2), args.get(3)) else {
