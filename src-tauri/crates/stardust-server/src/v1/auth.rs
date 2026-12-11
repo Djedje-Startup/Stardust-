@@ -229,7 +229,11 @@ pub async fn connexion(
         tx.commit().await?;
         return Err(ErreurApi::new(CodeErreur::AuthentificationRequise, "Identifiants invalides."));
     };
-    if !actif {
+    let sans_role = match organisation_id {
+        Some(org) if typ == "utilisateur" => !super::permission::a_un_role(&mut tx, org, personne_id).await?,
+        _ => false,
+    };
+    if !actif || sans_role {
         return Err(ErreurApi::new(CodeErreur::AuthentificationRequise, "Identifiants invalides."));
     }
     let (typ, aud) = match typ.as_str() {
@@ -402,11 +406,17 @@ pub async fn deconnexion(State(etat): State<Arc<Etat>>, p: Principal) -> Resulta
 
 /// `GET /auth/moi`
 pub async fn moi(State(etat): State<Arc<Etat>>, p: Principal) -> Resultat<Json<Moi>> {
+    let mut tx = etat.pool.begin().await?;
     let email: String = sqlx::query_scalar("SELECT email FROM plateforme.personne WHERE id = $1")
         .bind(p.personne_id)
-        .fetch_one(&etat.pool)
+        .fetch_one(&mut *tx)
         .await?;
-    Ok(Json(Moi { personne_id: p.personne_id.to_string(), organisation_id: p.organisation_id.map(|o| o.to_string()), email, typ: p.typ }))
+    let permissions = match p.organisation_id {
+        Some(org) => super::permission::effectives(&mut tx, org, p.personne_id).await?,
+        None => Vec::new(),
+    };
+    tx.commit().await?;
+    Ok(Json(Moi { personne_id: p.personne_id.to_string(), organisation_id: p.organisation_id.map(|o| o.to_string()), email, typ: p.typ, permissions }))
 }
 
 /// `GET /.well-known/jwks.json`

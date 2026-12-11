@@ -86,6 +86,9 @@ pub struct Moi {
     pub organisation_id: Option<String>,
     pub email: String,
     pub typ: TypePrincipal,
+    /// Permissions effectives `module:action` — pour l'affichage seulement,
+    /// le serveur revérifie à chaque requête.
+    pub permissions: Vec<String>,
 }
 
 /// `POST /auth/mot-de-passe`

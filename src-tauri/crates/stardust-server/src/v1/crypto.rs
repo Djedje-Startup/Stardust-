@@ -239,11 +239,16 @@ pub fn verifier_totp(secret: &[u8], code: &str, maintenant: i64, dernier_pas: i6
         let pas = maintenant / PAS_TOTP + d;
         let attendu = format!("{:06}", code_totp(secret, pas as u64));
         // comparaison à temps constant
-        if ring::constant_time::verify_slices_are_equal(attendu.as_bytes(), code.as_bytes()).is_ok() && pas > dernier_pas {
+        if egaux_temps_constant(attendu.as_bytes(), code.as_bytes()) && pas > dernier_pas {
             accepte = Some(pas);
         }
     }
     accepte
+}
+
+/// Égalité d'octets sans branchement dépendant du contenu.
+pub fn egaux_temps_constant(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Adresse `otpauth://` à scanner dans une application d'authentification.

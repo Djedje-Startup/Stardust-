@@ -178,6 +178,7 @@ pub async fn activer(
         }
     }
     r?;
+    super::permission::provisionner_administrateur(&mut tx, org, personne_id).await?;
     // 3. Enregistrer l'appareil.
     let appareil_id = Uuid::now_v7();
     let r = sqlx::query(
@@ -260,7 +261,7 @@ async fn reactiver_ou_refuser(
 }
 
 /// `POST /licences/jeton` — renouvelle le jeton de licence de l'appareil appelant.
-pub async fn renouveler(State(etat): State<Arc<Etat>>, a: PrincipalAppareil) -> Resultat<Json<serde_json::Value>> {
+pub async fn renouveler(State(etat): State<Arc<Etat>>, a: PrincipalAppareil) -> Resultat<Json<JetonLicence>> {
     let (jkt, empreinte, modules, expire_le): (String, Vec<u8>, Vec<String>, DateTime<Utc>) = sqlx::query_as(
         "SELECT a.jkt, a.empreinte_materielle, l.modules, l.expire_le
            FROM plateforme.appareil a JOIN plateforme.licence l ON l.id = a.licence_id
@@ -271,5 +272,5 @@ pub async fn renouveler(State(etat): State<Arc<Etat>>, a: PrincipalAppareil) -> 
     .fetch_one(&etat.pool)
     .await?;
     let jeton = jeton_licence(&etat, a.licence_id, a.organisation_id, a.appareil_id, &jkt, &empreinte, modules, expire_le);
-    Ok(Json(json!({ "jeton_licence": jeton })))
+    Ok(Json(JetonLicence { jeton_licence: jeton }))
 }

@@ -169,3 +169,62 @@ pub mod cle {
         }
     }
 }
+
+/// `POST /appareils/enroler` : réponse (le corps est un [`AppareilActivation`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReponseEnrolement {
+    pub appareil_id: String,
+    pub jeton_licence: String,
+}
+
+/// Réponse de `POST /licences/jeton`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JetonLicence {
+    pub jeton_licence: String,
+}
+
+/// Réclamations de la liste de révocation signée (spécification 8.5).
+/// `serie` ne décroît jamais : un client refuse une série inférieure à la dernière vue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListeRevocations {
+    pub organisation_id: String,
+    pub serie: i64,
+    pub appareils: Vec<String>,
+    pub licences: Vec<String>,
+    pub emis_le: i64,
+}
+
+/// `GET /licences/revocations`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReponseRevocations {
+    pub liste: String,
+}
+
+/// Montant : chaîne décimale + devise ISO 4217 (spécification 6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Montant {
+    pub valeur: String,
+    pub devise: String,
+}
+
+/// Une offre publique (`GET /offres/publiques`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Offre {
+    pub code: String,
+    pub nom: String,
+    pub modules: Vec<String>,
+    pub appareils_max: i32,
+    pub prix: Montant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListeOffres {
+    pub elements: Vec<Offre>,
+}

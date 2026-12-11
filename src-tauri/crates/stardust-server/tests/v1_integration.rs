@@ -459,3 +459,143 @@ async fn limitation_de_debit_connexion_et_activation() {
     assert_eq!(statuts[..5].iter().filter(|s| **s == StatusCode::CONFLICT).count(), 5);
     assert_eq!(statuts[5], StatusCode::TOO_MANY_REQUESTS);
 }
+
+// ------------------------------------------------------------------ permissions, postes, offres
+
+use stardust_server::v1::permission::{a_permission, Portee};
+
+/// Crée dans `org` un compte (mot de passe connu) ; avec `role` = Some(permissions), lui
+/// attribue un rôle portant ces permissions sur la portée donnée.
+async fn compte(e: &Etat, org: &str, role: Option<(&[(&str, &str)], &str, Option<Uuid>)>) -> (Uuid, String) {
+    let org = Uuid::parse_str(org).unwrap();
+    let (id, courriel) = (Uuid::now_v7(), email());
+    let hache = stardust_server::v1::auth::hacher("une phrase de passe longue".into()).await.unwrap();
+    let mut tx = e.pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('djecore.organisation_id', $1, true)").bind(org.to_string()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO plateforme.personne (id, organisation_id, typ, email, hache_mdp, nom) VALUES ($1, $2, 'utilisateur', $3, $4, 'X')")
+        .bind(id).bind(org).bind(&courriel).bind(hache).execute(&mut *tx).await.unwrap();
+    if let Some((permissions, portee, portee_id)) = role {
+        let r = Uuid::now_v7();
+        sqlx::query("INSERT INTO noyau.role (id, organisation_id, nom) VALUES ($1, $2, $3)")
+            .bind(r).bind(org).bind(r.to_string()).execute(&mut *tx).await.unwrap();
+        for (m, a) in permissions {
+            sqlx::query("INSERT INTO noyau.role_permission VALUES ($1, $2, $3, $4)")
+                .bind(r).bind(org).bind(m).bind(a).execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query("INSERT INTO noyau.attribution (id, organisation_id, personne_id, role_id, portee, portee_id) VALUES ($1, $2, $3, $4, $5, $6)")
+            .bind(Uuid::now_v7()).bind(org).bind(id).bind(r).bind(portee).bind(portee_id).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    (id, courriel)
+}
+
+async fn connecter(e: &Arc<Etat>, courriel: &str) -> (StatusCode, Value) {
+    appel(e, "POST", "/api/v1/auth/connexion", Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await
+}
+
+#[tokio::test]
+async fn un_compte_sans_role_ne_se_connecte_pas_et_sans_permission_est_refuse() {
+    let e = etat().await;
+    let (_, r) = activer(&e, &Appareil::nouveau(), &licence(&e, "ok").await, &email()).await;
+    let org = r["organisation_id"].as_str().unwrap();
+    let (_, sans_role) = compte(&e, org, None).await;
+    assert_eq!(connecter(&e, &sans_role).await.0, StatusCode::UNAUTHORIZED);
+    let (_, lecteur) = compte(&e, org, Some((&[], "organisation", None))).await;
+    let (s, r) = connecter(&e, &lecteur).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let jeton = r["jeton_acces"].as_str().unwrap();
+    let n = Appareil::nouveau();
+    let p = "/api/v1/appareils/enroler";
+    let corps = json!({ "cle_publique": crypto::b64(n.paire.public_key().as_ref()), "empreinte_materielle": crypto::b64(&n.empreinte), "nom": "P" });
+    let (s, r) = appel(&e, "POST", p, Some(corps), &[("authorization", format!("Bearer {jeton}")), ("dpop", n.dpop("POST", p))]).await;
+    assert_eq!((s, r["code"].as_str()), (StatusCode::FORBIDDEN, Some("permission_refusee")));
+}
+
+#[tokio::test]
+async fn une_permission_sur_une_unite_ne_vaut_que_pour_elle() {
+    let e = etat().await;
+    let (_, r) = activer(&e, &Appareil::nouveau(), &licence(&e, "ok").await, &email()).await;
+    let org = r["organisation_id"].as_str().unwrap();
+    let (u, v) = (Uuid::now_v7(), Uuid::now_v7());
+    let (personne, _) = compte(&e, org, Some((&[("noyau.appareils", "enroler")], "unite", Some(u)))).await;
+    let org = Uuid::parse_str(org).unwrap();
+    let mut tx = e.pool.begin().await.unwrap();
+    assert!(a_permission(&mut tx, org, personne, "noyau.appareils", "enroler", Portee::Unite(u)).await.unwrap());
+    assert!(!a_permission(&mut tx, org, personne, "noyau.appareils", "enroler", Portee::Unite(v)).await.unwrap());
+    assert!(!a_permission(&mut tx, org, personne, "noyau.appareils", "enroler", Portee::Organisation).await.unwrap());
+    assert!(!a_permission(&mut tx, org, personne, "noyau.appareils", "revoquer", Portee::Unite(u)).await.unwrap());
+    // une permission non déclarée est une erreur, pas un refus silencieux
+    assert!(a_permission(&mut tx, org, personne, "noyau.appareils", "pirater", Portee::Unite(u)).await.is_err());
+    // la permission d'une autre organisation n'existe pas pour celle-ci
+    assert!(!a_permission(&mut tx, Uuid::now_v7(), personne, "noyau.appareils", "enroler", Portee::Unite(u)).await.unwrap());
+}
+
+#[tokio::test]
+async fn enrolement_dans_la_limite_puis_revocation() {
+    let e = etat().await;
+    let a = Appareil::nouveau();
+    let (_, r) = activer(&e, &a, &licence(&e, "ok").await, &email()).await; // offre : 3 postes
+    let jeton = r["jetons"]["jeton_acces"].as_str().unwrap().to_string();
+    let (_, moi) = appel(&e, "GET", "/api/v1/auth/moi", None, &[("authorization", format!("Bearer {jeton}"))]).await;
+    assert!(moi["permissions"].as_array().unwrap().iter().any(|p| p == "noyau.appareils:enroler"), "{moi}");
+    let p = "/api/v1/appareils/enroler";
+    let enroler = |n: &Appareil| {
+        let corps = json!({ "cle_publique": crypto::b64(n.paire.public_key().as_ref()), "empreinte_materielle": crypto::b64(&n.empreinte), "nom": "P" });
+        let h = vec![("authorization", format!("Bearer {jeton}")), ("dpop", n.dpop("POST", p))];
+        let e = e.clone();
+        async move { appel(&e, "POST", p, Some(corps), &h).await }
+    };
+    let (b, c, d4) = (Appareil::nouveau(), Appareil::nouveau(), Appareil::nouveau());
+    let (s, rb) = enroler(&b).await;
+    assert_eq!(s, StatusCode::CREATED, "{rb}");
+    assert_eq!(enroler(&b).await.0, StatusCode::OK, "même poste : idempotent");
+    assert_eq!(enroler(&c).await.0, StatusCode::CREATED);
+    let (s, r) = enroler(&d4).await;
+    assert_eq!((s, r["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("validation")), "plafond de 3 postes");
+
+    // liste de révocation : série 0, signée
+    let pr = "/api/v1/licences/revocations";
+    let (_, r) = appel(&e, "GET", pr, None, &d(&a, &jeton, "GET", pr)).await;
+    let l0: stardust_contrat::licence::ListeRevocations = crypto::verifier(r["liste"].as_str().unwrap(), &e.cfg.cle_licences, "revocations+jwt").unwrap();
+    assert_eq!(l0.serie, 0);
+
+    // une autre organisation ne peut pas révoquer ce poste (404, pas 403)
+    let (_, autre) = activer(&e, &Appareil::nouveau(), &licence(&e, "ok").await, &email()).await;
+    let ja = autre["jetons"]["jeton_acces"].as_str().unwrap();
+    let chemin = format!("/api/v1/appareils/{}", rb["appareil_id"].as_str().unwrap());
+    assert_eq!(appel(&e, "DELETE", &chemin, None, &[("authorization", format!("Bearer {ja}"))]).await.0, StatusCode::NOT_FOUND);
+    // l'organisation le révoque ; la place se libère ; la série augmente
+    assert_eq!(appel(&e, "DELETE", &chemin, None, &[("authorization", format!("Bearer {jeton}"))]).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(appel(&e, "DELETE", &chemin, None, &[("authorization", format!("Bearer {jeton}"))]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(enroler(&d4).await.0, StatusCode::CREATED);
+    let (_, r) = appel(&e, "GET", pr, None, &d(&a, &jeton, "GET", pr)).await;
+    let l1: stardust_contrat::licence::ListeRevocations = crypto::verifier(r["liste"].as_str().unwrap(), &e.cfg.cle_licences, "revocations+jwt").unwrap();
+    assert_eq!(l1.serie, 1);
+    assert_eq!(l1.appareils, vec![rb["appareil_id"].as_str().unwrap().to_string()]);
+
+    // révoquer le poste de l'administrateur coupe son accès à la requête suivante
+    let chemin_a = format!("/api/v1/appareils/{}", r_appareil(&e, &a).await);
+    assert_eq!(appel(&e, "DELETE", &chemin_a, None, &[("authorization", format!("Bearer {jeton}"))]).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(appel(&e, "GET", "/api/v1/sync/etat", None, &d(&a, &jeton, "GET", "/api/v1/sync/etat")).await.0, StatusCode::UNAUTHORIZED);
+}
+
+async fn r_appareil(e: &Etat, a: &Appareil) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM plateforme.appareil WHERE jkt = $1")
+        .bind(crypto::jkt(a.paire.public_key().as_ref())).fetch_one(&e.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn seules_les_offres_publiques_sont_listees() {
+    let e = etat().await;
+    let (publique, privee) = (format!("p{}", &Uuid::now_v7().simple().to_string()[..20]), format!("x{}", &Uuid::now_v7().simple().to_string()[..20]));
+    for (code, vis) in [(&publique, true), (&privee, false)] {
+        sqlx::query("INSERT INTO plateforme.offre VALUES ($1, 'Offre', ARRAY['noyau'], 2, 125000.00, 'XAF', $2)")
+            .bind(code).bind(vis).execute(&e.pool).await.unwrap();
+    }
+    let (s, r) = appel(&e, "GET", "/api/v1/offres/publiques", None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    let codes: Vec<&str> = r["elements"].as_array().unwrap().iter().map(|o| o["code"].as_str().unwrap()).collect();
+    assert!(codes.contains(&publique.as_str()) && !codes.contains(&privee.as_str()));
+    let o = r["elements"].as_array().unwrap().iter().find(|o| o["code"] == publique.as_str()).unwrap();
+    assert_eq!(o["prix"], json!({ "valeur": "125000.00", "devise": "XAF" }));
+}

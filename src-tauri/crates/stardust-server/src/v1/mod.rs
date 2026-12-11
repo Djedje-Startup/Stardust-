@@ -4,15 +4,17 @@
 //! `BYPASSRLS`, sans `DELETE`. Les tables `sync.*` sont cloisonnées par RLS ;
 //! l'organisation vient TOUJOURS du jeton, jamais du corps de la requête.
 
+pub mod appareil;
 pub mod auth;
 pub mod crypto;
 pub mod erreur;
 pub mod licence;
+pub mod permission;
 pub mod principal;
 pub mod sync;
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{async_trait, Json, Router};
 use crypto::Signataire;
 use erreur::ErreurApi;
@@ -167,6 +169,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/api/v1/auth/moi", "utilisateur"),
     ("POST", "/api/v1/licences/activer", "avant_session"),
     ("POST", "/api/v1/licences/jeton", "appareil"),
+    ("GET", "/api/v1/licences/revocations", "appareil"),
+    ("POST", "/api/v1/appareils/enroler", "noyau.appareils:enroler"),
+    ("DELETE", "/api/v1/appareils/:id", "noyau.appareils:revoquer"),
+    ("GET", "/api/v1/offres/publiques", "publique"),
     ("POST", "/api/v1/admin/licences", "plateforme"),
     ("GET", "/api/v1/sync/etat", "appareil"),
     ("POST", "/api/v1/sync/pousser", "appareil"),
@@ -182,6 +188,10 @@ pub fn routeur(etat: Arc<Etat>) -> Router {
         .route("/auth/moi", get(auth::moi))
         .route("/licences/activer", post(licence::activer))
         .route("/licences/jeton", post(licence::renouveler))
+        .route("/licences/revocations", get(appareil::revocations))
+        .route("/appareils/enroler", post(appareil::enroler))
+        .route("/appareils/:id", delete(appareil::revoquer))
+        .route("/offres/publiques", get(appareil::offres_publiques))
         .route("/admin/licences", post(licence::creer))
         .route("/sync/etat", get(sync::etat))
         .route("/sync/pousser", post(sync::pousser).layer(DefaultBodyLimit::max(8 << 20)))
