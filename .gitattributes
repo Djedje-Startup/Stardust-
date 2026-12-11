@@ -1,0 +1,2 @@
+# Les migrations sont empreintées par sqlx : contenu figé octet pour octet.
+src-tauri/crates/stardust-server/migrations-v1/** -text

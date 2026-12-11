@@ -18,7 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [workspace]
-members = [".", "crates/stardust-core", "crates/stardust-server"]
+members = [".", "crates/stardust-core", "crates/stardust-server", "crates/stardust-contrat"]
 
 [dependencies]
 # B1 : logique et serveur découpés en crates (sans changement de comportement).
