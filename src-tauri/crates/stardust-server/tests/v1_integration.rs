@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use stardust_contrat::licence::cle;
 use stardust_server::v1::crypto::{self, Signataire};
 use stardust_server::v1::sync::{Registre, RegleConflit};
-use stardust_server::v1::{routeur, Config, Etat};
+use stardust_server::v1::{routeur, Config, Etat, Limites};
 use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -18,6 +18,10 @@ use uuid::Uuid;
 const URL: &str = "http://test";
 
 async fn etat() -> Arc<Etat> {
+    etat_avec(Limites::default()).await
+}
+
+async fn etat_avec(limites: Limites) -> Arc<Etat> {
     dotenv::from_path("../../.env").ok();
     let url = std::env::var("DATABASE_URL_V1_APP").expect("DATABASE_URL_V1_APP (voir scripts/roles_dev.sql)");
     let pool = sqlx::postgres::PgPoolOptions::new().max_connections(30).connect(&url).await.expect("PostgreSQL");
@@ -26,6 +30,8 @@ async fn etat() -> Arc<Etat> {
         cle_jetons: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
         cle_licences: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
         cle_hmac_licences: crypto::aleatoire::<32>().to_vec(),
+        cle_chiffrement: crypto::aleatoire::<32>().to_vec(),
+        limites,
         registre: Registre::default()
             .declarer("essai.saisie", RegleConflit::LocalGagne)
             .declarer("essai.reference", RegleConflit::ServeurGagne),
@@ -377,4 +383,79 @@ async fn synchronisation_idempotente_ordonnee_et_cloisonnee() {
     assert_eq!(r["elements"].as_array().unwrap().len(), 0, "fuite entre organisations");
     // le jeton de A présenté depuis l'appareil de B : refusé
     assert_eq!(pousser(&e, &ja, &b, vec![]).await.0, StatusCode::UNAUTHORIZED);
+}
+
+// ------------------------------------------------------------------ 5.1 / 5.6
+
+async fn admin_plateforme(e: &Etat) -> (String, Vec<u8>) {
+    let courriel = email();
+    let secret = crypto::aleatoire::<20>().to_vec();
+    let hache = stardust_server::v1::auth::hacher("une phrase de passe longue".into()).await.unwrap();
+    sqlx::query("INSERT INTO plateforme.personne (id, typ, email, hache_mdp, nom, totp_secret_chiffre) VALUES ($1, 'plateforme', $2, $3, 'Agence', $4)")
+        .bind(Uuid::now_v7()).bind(&courriel).bind(hache).bind(crypto::chiffrer(&e.cfg.cle_chiffrement, &secret))
+        .execute(&e.pool).await.unwrap();
+    (courriel, secret)
+}
+
+fn code(secret: &[u8], decalage: i64) -> String {
+    let pas = chrono::Utc::now().timestamp() / crypto::PAS_TOTP + decalage;
+    format!("{:06}", crypto::code_totp(secret, pas as u64))
+}
+
+#[tokio::test]
+async fn la_plateforme_exige_un_second_facteur_non_rejouable() {
+    let e = etat().await;
+    let (courriel, secret) = admin_plateforme(&e).await;
+    let p = "/api/v1/auth/connexion";
+    let (s, r) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "le mot de passe seul ne donne pas de jetons : {r}");
+    assert!(r.get("jeton_acces").is_none());
+    let defi = r["defi"].as_str().unwrap().to_string();
+    // mauvais code
+    let (s, _) = appel(&e, "POST", "/api/v1/auth/2fa", Some(json!({ "defi": defi, "code": "000000" })), &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // bon code
+    let c = code(&secret, 0);
+    let (s, r) = appel(&e, "POST", "/api/v1/auth/2fa", Some(json!({ "defi": defi, "code": c })), &[]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let jeton = r["jeton_acces"].as_str().unwrap().to_string();
+    // défi rejoué, et même code rejoué avec un nouveau défi : refusés
+    assert_eq!(appel(&e, "POST", "/api/v1/auth/2fa", Some(json!({ "defi": defi, "code": c })), &[]).await.0, StatusCode::UNAUTHORIZED);
+    let (_, r) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await;
+    let defi2 = r["defi"].as_str().unwrap();
+    assert_eq!(appel(&e, "POST", "/api/v1/auth/2fa", Some(json!({ "defi": defi2, "code": c })), &[]).await.0, StatusCode::UNAUTHORIZED);
+    // le jeton obtenu permet de créer une licence ; la clé n'est rendue qu'une fois
+    let corps = json!({ "offre": "essai", "modules": ["noyau"], "appareils_max": 2, "duree_jours": 30 });
+    let (s, r) = appel(&e, "POST", "/api/v1/admin/licences", Some(corps), &[("authorization", format!("Bearer {jeton}"))]).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    let cle_creee = r["cle"].as_str().unwrap();
+    assert!(cle::normaliser(cle_creee).is_some());
+    assert_eq!(activer(&e, &Appareil::nouveau(), cle_creee, &email()).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn un_administrateur_plateforme_ne_peut_exister_sans_second_facteur() {
+    let e = etat().await;
+    let r = sqlx::query("INSERT INTO plateforme.personne (id, typ, email, hache_mdp, nom) VALUES ($1, 'plateforme', $2, 'x', 'x')")
+        .bind(Uuid::now_v7()).bind(email()).execute(&e.pool).await;
+    assert!(r.is_err(), "contrainte plateforme_exige_2fa");
+}
+
+#[tokio::test]
+async fn limitation_de_debit_connexion_et_activation() {
+    let e = etat_avec(Limites::production()).await;
+    let courriel = email();
+    let p = "/api/v1/auth/connexion";
+    let mut statuts = Vec::new();
+    for _ in 0..6 {
+        statuts.push(appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "x" })), &[]).await.0);
+    }
+    assert_eq!(statuts[5], StatusCode::TOO_MANY_REQUESTS, "{statuts:?}");
+    // activation : 5 par heure et par adresse
+    let mut statuts = Vec::new();
+    for _ in 0..6 {
+        statuts.push(activer(&e, &Appareil::nouveau(), "pas-une-cle", &email()).await.0);
+    }
+    assert_eq!(statuts[..5].iter().filter(|s| **s == StatusCode::CONFLICT).count(), 5);
+    assert_eq!(statuts[5], StatusCode::TOO_MANY_REQUESTS);
 }

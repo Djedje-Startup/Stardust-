@@ -96,11 +96,13 @@ pub async fn creer(State(etat): State<Arc<Etat>>, p: Principal, Corps(d): Corps<
 /// `POST /licences/activer` — une seule transaction (spécification 8.3).
 pub async fn activer(
     State(etat): State<Arc<Etat>>,
+    ip: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     entetes: HeaderMap,
     methode: Method,
     uri: OriginalUri,
     Corps(d): Corps<DemandeActivation>,
 ) -> Resultat<(StatusCode, Json<ReponseActivation>)> {
+    etat.limiter("activation_ip", &super::auth::ip_de(&ip), etat.cfg.limites.activation_ip)?;
     // Preuve de possession : la preuve DPoP doit être signée par la clé annoncée.
     let preuve_invalide = || ErreurApi::new(CodeErreur::PreuveAppareilInvalide, "Preuve d'appareil invalide.");
     let preuve = preuve_optionnelle(&etat, &entetes, &methode, &uri)?.ok_or_else(preuve_invalide)?;
@@ -120,6 +122,7 @@ pub async fn activer(
     valider_mot_de_passe(&d.administrateur.mot_de_passe)?;
     let Some(canon) = cle::normaliser(&d.cle) else { return Err(ErreurApi::licence()) };
     let empreinte_cle = crypto::empreinte_cle_licence(&etat.cfg.cle_hmac_licences, &canon);
+    etat.limiter("activation_cle", &crypto::b64(&empreinte_cle), etat.cfg.limites.activation_cle)?;
 
     let hache = hacher(d.administrateur.mot_de_passe.clone()).await?;
     let jkt = preuve.jkt.clone();

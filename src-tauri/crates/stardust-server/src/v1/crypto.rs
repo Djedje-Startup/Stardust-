@@ -212,3 +212,88 @@ mod tests {
         assert!(verifier_dpop(&d, "POST", "http://h/a", 1000 + FENETRE_DPOP + 1).is_none());
     }
 }
+
+// ---------------------------------------------------------------- TOTP (RFC 6238)
+
+/// Durée d'un pas TOTP, en secondes.
+pub const PAS_TOTP: i64 = 30;
+
+/// Code TOTP à 6 chiffres (HMAC-SHA1, imposé par les applications d'authentification).
+pub fn code_totp(secret: &[u8], pas: u64) -> u32 {
+    let cle = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
+    let h = ring::hmac::sign(&cle, &pas.to_be_bytes());
+    let h = h.as_ref();
+    let o = (h[19] & 0x0f) as usize;
+    u32::from_be_bytes([h[o] & 0x7f, h[o + 1], h[o + 2], h[o + 3]]) % 1_000_000
+}
+
+/// Vérifie `code` sur les pas -1, 0, +1, en refusant tout pas déjà utilisé
+/// (anti-rejeu). Rend le pas accepté.
+pub fn verifier_totp(secret: &[u8], code: &str, maintenant: i64, dernier_pas: i64) -> Option<i64> {
+    let code = code.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut accepte = None;
+    for d in -1..=1 {
+        let pas = maintenant / PAS_TOTP + d;
+        let attendu = format!("{:06}", code_totp(secret, pas as u64));
+        // comparaison à temps constant
+        if ring::constant_time::verify_slices_are_equal(attendu.as_bytes(), code.as_bytes()).is_ok() && pas > dernier_pas {
+            accepte = Some(pas);
+        }
+    }
+    accepte
+}
+
+/// Adresse `otpauth://` à scanner dans une application d'authentification.
+pub fn uri_totp(secret: &[u8], compte: &str) -> String {
+    let s = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, secret);
+    format!("otpauth://totp/Stardust:{compte}?secret={s}&issuer=Stardust&digits=6&period=30")
+}
+
+// ---------------------------------------------------------------- chiffrement au repos
+
+/// AES-256-GCM ; sortie = nonce (12 octets) ‖ chiffré.
+pub fn chiffrer(cle: &[u8], clair: &[u8]) -> Vec<u8> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let c = aes_gcm::Aes256Gcm::new_from_slice(cle).expect("clé de 32 octets");
+    let nonce = aleatoire::<12>();
+    let mut sortie = nonce.to_vec();
+    sortie.extend(c.encrypt(aes_gcm::Nonce::from_slice(&nonce), clair).expect("chiffrement"));
+    sortie
+}
+
+pub fn dechiffrer(cle: &[u8], donnees: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    if donnees.len() < 12 {
+        return None;
+    }
+    let c = aes_gcm::Aes256Gcm::new_from_slice(cle).ok()?;
+    c.decrypt(aes_gcm::Nonce::from_slice(&donnees[..12]), &donnees[12..]).ok()
+}
+
+#[cfg(test)]
+mod tests_totp {
+    use super::*;
+
+    #[test]
+    fn vecteur_rfc_6238_et_anti_rejeu() {
+        // RFC 6238, annexe B : T = 59 s → 94287082 (8 chiffres) → 287082 (6 chiffres).
+        assert_eq!(code_totp(b"12345678901234567890", 1), 287_082);
+        assert_eq!(verifier_totp(b"12345678901234567890", "287082", 59, 0), Some(1));
+        assert_eq!(verifier_totp(b"12345678901234567890", "287082", 59, 1), None, "pas déjà utilisé");
+        assert_eq!(verifier_totp(b"12345678901234567890", "287083", 59, 0), None);
+    }
+
+    #[test]
+    fn chiffrement_authentifie() {
+        let k = aleatoire::<32>();
+        let c = chiffrer(&k, b"secret");
+        assert_eq!(dechiffrer(&k, &c).as_deref(), Some(&b"secret"[..]));
+        let mut f = c.clone();
+        *f.last_mut().unwrap() ^= 1;
+        assert!(dechiffrer(&k, &f).is_none());
+        assert!(dechiffrer(&aleatoire::<32>(), &c).is_none());
+    }
+}

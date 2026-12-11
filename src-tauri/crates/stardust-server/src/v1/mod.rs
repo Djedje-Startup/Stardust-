@@ -31,7 +31,38 @@ pub struct Config {
     pub cle_jetons: Signataire,
     pub cle_licences: Signataire,
     pub cle_hmac_licences: Vec<u8>,
+    /// Clé AES-256 du chiffrement au repos (secrets TOTP).
+    pub cle_chiffrement: Vec<u8>,
     pub registre: sync::Registre,
+    pub limites: Limites,
+}
+
+/// Plafond : au plus `max` requêtes par `fenetre` secondes.
+#[derive(Debug, Clone, Copy)]
+pub struct Limite {
+    pub max: usize,
+    pub fenetre: i64,
+}
+
+/// Limitation de débit (spécification 5.6). `None` = pas de plafond.
+#[derive(Debug, Clone, Default)]
+pub struct Limites {
+    pub connexion_compte: Option<Limite>,
+    pub connexion_ip: Option<Limite>,
+    pub activation_ip: Option<Limite>,
+    pub activation_cle: Option<Limite>,
+}
+
+impl Limites {
+    /// Valeurs de la spécification 5.6.
+    pub fn production() -> Self {
+        Self {
+            connexion_compte: Some(Limite { max: 5, fenetre: 60 }),
+            connexion_ip: Some(Limite { max: 30, fenetre: 60 }),
+            activation_ip: Some(Limite { max: 5, fenetre: 3600 }),
+            activation_cle: Some(Limite { max: 10, fenetre: 86_400 }),
+        }
+    }
 }
 
 pub struct Etat {
@@ -39,11 +70,13 @@ pub struct Etat {
     pub cfg: Config,
     /// Identifiants de preuves DPoP déjà vus (anti-rejeu), avec leur `iat`.
     jti_vus: Mutex<HashMap<String, i64>>,
+    /// Horodatages récents par (règle, clé), pour la limitation de débit.
+    compteurs: Mutex<HashMap<String, std::collections::VecDeque<i64>>>,
 }
 
 impl Etat {
     pub fn new(pool: PgPool, cfg: Config) -> Arc<Self> {
-        Arc::new(Self { pool, cfg, jti_vus: Mutex::new(HashMap::new()) })
+        Arc::new(Self { pool, cfg, jti_vus: Mutex::new(HashMap::new()), compteurs: Mutex::new(HashMap::new()) })
     }
 
     /// Faux si la preuve a déjà été présentée (rejeu).
@@ -53,6 +86,29 @@ impl Etat {
         vus.insert(cle, iat).is_none()
     }
 
+    /// Compte une requête pour (`regle`, `cle`) ; au-delà du plafond, `429`
+    /// avec `Retry-After`. Mémoire du processus : avec plusieurs instances, le
+    /// plafond s'applique par instance (à reporter dans PostgreSQL ou au proxy).
+    pub(crate) fn limiter(&self, regle: &str, cle: &str, limite: Option<Limite>) -> erreur::Resultat<()> {
+        let Some(l) = limite else { return Ok(()) };
+        let t = principal::maintenant();
+        let mut c = self.compteurs.lock().unwrap_or_else(|e| e.into_inner());
+        if c.len() > 100_000 {
+            c.retain(|_, v| v.back().is_some_and(|&d| d > t - 86_400));
+        }
+        let file = c.entry(format!("{regle}:{cle}")).or_default();
+        while file.front().is_some_and(|&d| d <= t - l.fenetre) {
+            file.pop_front();
+        }
+        if file.len() >= l.max {
+            let mut e = ErreurApi::new(stardust_contrat::erreur::CodeErreur::TropDeRequetes, "Trop de tentatives. Réessayez plus tard.");
+            e.reessayer_dans = Some((file.front().copied().unwrap_or(t) + l.fenetre - t).max(1) as u64);
+            return Err(e);
+        }
+        file.push_back(t);
+        Ok(())
+    }
+
     /// Lit la configuration dans l'environnement ; refuse de démarrer s'il manque un secret.
     pub fn config_depuis_env() -> Result<Config, String> {
         fn secret(nom: &str) -> Result<Vec<u8>, String> {
@@ -60,6 +116,10 @@ impl Etat {
             crypto::de_b64(v.trim()).ok_or_else(|| format!("variable {nom} : base64url attendu"))
         }
         let cle_hmac_licences = secret("STARDUST_CLE_HMAC_LICENCES")?;
+        let cle_chiffrement = secret("STARDUST_CLE_CHIFFREMENT")?;
+        if cle_chiffrement.len() != 32 {
+            return Err("STARDUST_CLE_CHIFFREMENT : 32 octets exactement".into());
+        }
         if cle_hmac_licences.len() < 32 {
             return Err("STARDUST_CLE_HMAC_LICENCES : 32 octets au moins".into());
         }
@@ -74,7 +134,9 @@ impl Etat {
             cle_jetons: Signataire::depuis_pkcs8(&secret("STARDUST_CLE_JETONS")?)?,
             cle_licences: Signataire::depuis_pkcs8(&secret("STARDUST_CLE_LICENCES")?)?,
             cle_hmac_licences,
+            cle_chiffrement,
             registre,
+            limites: Limites::production(),
         })
     }
 }
@@ -99,6 +161,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/sante", "publique"),
     ("GET", "/.well-known/jwks.json", "publique"),
     ("POST", "/api/v1/auth/connexion", "avant_session"),
+    ("POST", "/api/v1/auth/2fa", "avant_session"),
     ("POST", "/api/v1/auth/rafraichir", "avant_session"),
     ("POST", "/api/v1/auth/deconnexion", "utilisateur"),
     ("GET", "/api/v1/auth/moi", "utilisateur"),
@@ -113,6 +176,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
 pub fn routeur(etat: Arc<Etat>) -> Router {
     let api = Router::new()
         .route("/auth/connexion", post(auth::connexion))
+        .route("/auth/2fa", post(auth::deux_facteurs))
         .route("/auth/rafraichir", post(auth::rafraichir))
         .route("/auth/deconnexion", post(auth::deconnexion))
         .route("/auth/moi", get(auth::moi))
@@ -135,7 +199,7 @@ pub fn routeur(etat: Arc<Etat>) -> Router {
 mod tests {
     #[test]
     fn toute_route_est_declaree() {
-        let source = include_str!("mod.rs");
+        let source = include_str!("mod.rs").replace("\r\n", "\n");
         let debut = source.find("pub fn routeur").unwrap();
         let corps = &source[debut..source[debut..].find("\n}\n").unwrap() + debut];
         let mut exposees = 0;

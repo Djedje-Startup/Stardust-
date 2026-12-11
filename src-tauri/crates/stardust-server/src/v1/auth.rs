@@ -7,9 +7,12 @@ use super::{Corps, Etat, EMETTEUR};
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use axum::extract::{OriginalUri, State};
-use axum::http::{HeaderMap, Method};
+use axum::extract::{ConnectInfo, OriginalUri, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use serde_json::json;
 use sqlx::PgConnection;
 use stardust_contrat::auth::*;
@@ -19,6 +22,22 @@ use uuid::Uuid;
 
 /// Durée de vie du jeton d'accès (15 min).
 pub const DUREE_ACCES: i64 = 15 * 60;
+/// Durée de validité d'un défi de second facteur (dans la fenêtre anti-rejeu).
+pub const DUREE_DEFI: i64 = 120;
+
+/// Adresse du client, pour la limitation de débit.
+pub fn ip_de(ip: &Option<ConnectInfo<SocketAddr>>) -> String {
+    ip.as_ref().map(|c| c.0.ip().to_string()).unwrap_or_else(|| "inconnue".into())
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReclamationsDefi {
+    sub: String,
+    iat: i64,
+    exp: i64,
+    jti: String,
+}
+
 /// Seuil d'échecs avant verrouillage progressif.
 pub const SEUIL_ECHECS: i32 = 5;
 
@@ -164,13 +183,16 @@ pub async fn ouvrir_session(c: &mut PgConnection, etat: &Etat, id: &Identite, jk
 /// l'organisation, les jetons sont liés à cet appareil.
 pub async fn connexion(
     State(etat): State<Arc<Etat>>,
+    ip: Option<ConnectInfo<SocketAddr>>,
     entetes: HeaderMap,
     methode: Method,
     uri: OriginalUri,
     Corps(d): Corps<DemandeConnexion>,
-) -> Resultat<Json<Jetons>> {
-    let preuve: Option<PreuveDpop> = preuve_optionnelle(&etat, &entetes, &methode, &uri)?;
+) -> Resultat<Response> {
     let email = d.email.trim().to_lowercase();
+    etat.limiter("connexion_ip", &ip_de(&ip), etat.cfg.limites.connexion_ip)?;
+    etat.limiter("connexion_compte", &email, etat.cfg.limites.connexion_compte)?;
+    let preuve: Option<PreuveDpop> = preuve_optionnelle(&etat, &entetes, &methode, &uri)?;
     let mut tx = etat.pool.begin().await?;
     let ligne: Option<(Uuid, Option<Uuid>, String, String, bool, i64, Option<i64>)> = sqlx::query_as(
         "SELECT id, organisation_id, typ, hache_mdp, actif, version_perm,
@@ -215,6 +237,17 @@ pub async fn connexion(
         "plateforme" => (TypePrincipal::Plateforme, Audience::Admin),
         _ => (TypePrincipal::Responsable, Audience::Zenith),
     };
+    // Plateforme : second facteur obligatoire. Le mot de passe seul ne donne
+    // qu'un défi à usage unique ; l'échec du code compte comme un échec.
+    if typ == TypePrincipal::Plateforme {
+        tx.commit().await?;
+        let t = maintenant();
+        let defi = etat.cfg.cle_jetons.signer(
+            "defi2fa+jwt",
+            &ReclamationsDefi { sub: personne_id.to_string(), iat: t, exp: t + DUREE_DEFI, jti: Uuid::now_v7().to_string() },
+        );
+        return Ok((StatusCode::ACCEPTED, Json(Defi2fa { defi, expire_dans: DUREE_DEFI as u64 })).into_response());
+    }
     // Liaison à l'appareil : il doit être actif ET de la même organisation.
     let jkt = match (preuve, organisation_id) {
         (Some(p), Some(org)) => {
@@ -242,6 +275,71 @@ pub async fn connexion(
     let id = Identite { personne_id, organisation_id, typ, aud, version_perm };
     let jetons = ouvrir_session(&mut tx, &etat, &id, jkt).await?;
     auditer(&mut tx, organisation_id, &personne_id.to_string(), "connexion", json!({})).await?;
+    tx.commit().await?;
+    Ok(Json(jetons).into_response())
+}
+
+/// `POST /auth/2fa` : défi + code TOTP → jetons d'administration.
+pub async fn deux_facteurs(
+    State(etat): State<Arc<Etat>>,
+    ip: Option<ConnectInfo<SocketAddr>>,
+    Corps(d): Corps<DemandeDeuxFacteurs>,
+) -> Resultat<Json<Jetons>> {
+    etat.limiter("connexion_ip", &ip_de(&ip), etat.cfg.limites.connexion_ip)?;
+    let r: ReclamationsDefi = crypto::verifier(&d.defi, &etat.cfg.cle_jetons, "defi2fa+jwt").ok_or_else(ErreurApi::auth)?;
+    let t = maintenant();
+    if r.exp <= t {
+        return Err(ErreurApi::auth());
+    }
+    etat.limiter("connexion_compte", &r.sub, etat.cfg.limites.connexion_compte)?;
+    let personne_id = Uuid::parse_str(&r.sub).map_err(|_| ErreurApi::auth())?;
+    let mut tx = etat.pool.begin().await?;
+    let ligne: Option<(Option<Vec<u8>>, i64, bool, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT totp_secret_chiffre, totp_dernier_pas, actif,
+                CASE WHEN verrou_jusqu > now() THEN ceil(extract(epoch FROM verrou_jusqu - now()))::bigint END,
+                version_perm
+           FROM plateforme.personne WHERE id = $1 AND typ = 'plateforme' FOR UPDATE",
+    )
+    .bind(personne_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((Some(secret_chiffre), dernier_pas, true, verrou, version_perm)) = ligne else {
+        return Err(ErreurApi::auth());
+    };
+    if let Some(reste) = verrou {
+        let mut e = ErreurApi::new(CodeErreur::CompteVerrouille, "Trop de tentatives. Réessayez plus tard.");
+        e.reessayer_dans = Some(reste.max(1) as u64);
+        return Err(e);
+    }
+    let secret = crypto::dechiffrer(&etat.cfg.cle_chiffrement, &secret_chiffre).ok_or_else(|| ErreurApi::interne("secret TOTP indéchiffrable"))?;
+    let Some(pas) = crypto::verifier_totp(&secret, &d.code, t, dernier_pas) else {
+        sqlx::query(
+            "UPDATE plateforme.personne SET echecs = echecs + 1,
+                    verrou_jusqu = CASE WHEN echecs + 1 >= $2
+                        THEN now() + make_interval(mins => least(power(2, echecs + 1 - $2)::int, 60))
+                        ELSE verrou_jusqu END
+              WHERE id = $1",
+        )
+        .bind(personne_id)
+        .bind(SEUIL_ECHECS)
+        .execute(&mut *tx)
+        .await?;
+        auditer(&mut tx, None, &personne_id.to_string(), "connexion.2fa_echec", json!({})).await?;
+        tx.commit().await?;
+        return Err(ErreurApi::new(CodeErreur::AuthentificationRequise, "Code invalide."));
+    };
+    // Défi à usage unique.
+    if !etat.consommer_jti(format!("defi:{}", r.jti), r.iat, t) {
+        return Err(ErreurApi::auth());
+    }
+    sqlx::query("UPDATE plateforme.personne SET totp_dernier_pas = $2, echecs = 0, verrou_jusqu = NULL WHERE id = $1")
+        .bind(personne_id)
+        .bind(pas)
+        .execute(&mut *tx)
+        .await?;
+    let id = Identite { personne_id, organisation_id: None, typ: TypePrincipal::Plateforme, aud: Audience::Admin, version_perm };
+    let jetons = ouvrir_session(&mut tx, &etat, &id, None).await?;
+    auditer(&mut tx, None, &personne_id.to_string(), "connexion", json!({ "second_facteur": true })).await?;
     tx.commit().await?;
     Ok(Json(jetons))
 }

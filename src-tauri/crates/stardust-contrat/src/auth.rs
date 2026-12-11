@@ -115,3 +115,20 @@ pub struct CleJwk {
 pub struct Jwks {
     pub keys: Vec<CleJwk>,
 }
+
+/// Réponse `202` de `POST /auth/connexion` quand un second facteur est exigé.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Defi2fa {
+    /// Jeton de défi, à usage unique, à renvoyer à `POST /auth/2fa`.
+    pub defi: String,
+    pub expire_dans: u64,
+}
+
+/// `POST /auth/2fa`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DemandeDeuxFacteurs {
+    pub defi: String,
+    pub code: String,
+}
