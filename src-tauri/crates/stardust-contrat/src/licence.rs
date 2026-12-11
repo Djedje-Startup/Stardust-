@@ -37,7 +37,11 @@ pub struct DemandeActivation {
     pub cle: String,
     pub appareil: AppareilActivation,
     pub organisation: OrganisationActivation,
-    pub administrateur: AdministrateurActivation,
+    /// Absent : l'organisation est créée sans compte ; son premier
+    /// administrateur est créé ensuite depuis CE poste
+    /// (`POST /licences/administrateur`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub administrateur: Option<AdministrateurActivation>,
 }
 
 /// Réponse d'activation.
@@ -50,7 +54,8 @@ pub struct ReponseActivation {
     pub jeton_licence: String,
     /// Vrai si l'appareil était déjà activé avec cette clé (réactivation idempotente).
     pub reactivation: bool,
-    /// Jetons de session du premier administrateur (absents en réactivation).
+    /// Jetons de session du premier administrateur (absents en réactivation
+    /// et quand l'activation ne crée pas d'administrateur).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jetons: Option<Jetons>,
 }

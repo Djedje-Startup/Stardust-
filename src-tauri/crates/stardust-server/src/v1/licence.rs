@@ -119,17 +119,18 @@ pub async fn activer(
         .ok_or_else(|| ErreurApi::invalide("Empreinte matérielle invalide."))?;
     let nom_appareil = d.appareil.nom.trim();
     let nom_org = d.organisation.nom.trim();
-    let nom_admin = d.administrateur.nom.trim();
-    if [nom_appareil, nom_org, nom_admin].iter().any(|n| n.is_empty() || n.chars().count() > 200) {
+    let admin = d.administrateur.as_ref().map(AdministrateurValide::depuis).transpose()?;
+    if [nom_appareil, nom_org].iter().any(|n| !nom_valide(n)) {
         return Err(ErreurApi::new(CodeErreur::Validation, "Noms obligatoires (200 caractères au plus)."));
     }
-    let email = normaliser_email(&d.administrateur.email)?;
-    valider_mot_de_passe(&d.administrateur.mot_de_passe)?;
     let Some(canon) = cle::normaliser(&d.cle) else { return Err(ErreurApi::licence()) };
     let empreinte_cle = crypto::empreinte_cle_licence(&etat.cfg.cle_hmac_licences, &canon);
     etat.limiter("activation_cle", &crypto::b64(&empreinte_cle), etat.cfg.limites.activation_cle)?;
 
-    let hache = hacher(d.administrateur.mot_de_passe.clone()).await?;
+    let hache = match &d.administrateur {
+        Some(a) => Some(hacher(a.mot_de_passe.clone()).await?),
+        None => None,
+    };
     let jkt = preuve.jkt.clone();
 
     let mut tx = etat.pool.begin().await?;
@@ -164,26 +165,10 @@ pub async fn activer(
         .execute(&mut *tx)
         .await?;
     sqlx::query("INSERT INTO sync.compteur (organisation_id) VALUES ($1)").bind(org).execute(&mut *tx).await?;
-    let personne_id = Uuid::now_v7();
-    let r = sqlx::query(
-        "INSERT INTO plateforme.personne (id, organisation_id, typ, email, hache_mdp, nom)
-         VALUES ($1, $2, 'utilisateur', $3, $4, $5)",
-    )
-    .bind(personne_id)
-    .bind(org)
-    .bind(&email)
-    .bind(&hache)
-    .bind(nom_admin)
-    .execute(&mut *tx)
-    .await;
-    if let Err(sqlx::Error::Database(e)) = &r {
-        if e.is_unique_violation() {
-            tx.rollback().await?;
-            return Err(ErreurApi::new(CodeErreur::Validation, "Cette adresse e-mail est déjà utilisée."));
-        }
-    }
-    r?;
-    super::permission::provisionner_administrateur(&mut tx, &etat.cfg.registre, org, personne_id).await?;
+    let personne_id = match (&admin, &hache) {
+        (Some(a), Some(h)) => Some(creer_administrateur(&mut tx, etat.as_ref(), org, a, h).await?),
+        _ => None,
+    };
     // 3. Enregistrer l'appareil.
     let appareil_id = Uuid::now_v7();
     let r = sqlx::query(
@@ -208,10 +193,16 @@ pub async fn activer(
     }
     r?;
     // 4. Audit (4 derniers caractères de la clé au plus).
-    auditer(&mut tx, Some(org), &personne_id.to_string(), "licence.activation",
-        json!({ "licence_id": licence_id, "appareil_id": appareil_id, "cle_suffixe": suffixe(&canon) })).await?;
-    let id = Identite { personne_id, organisation_id: Some(org), typ: TypePrincipal::Utilisateur, aud: Audience::Djedje, version_perm: 1 };
-    let jetons = ouvrir_session(&mut tx, &etat, &id, Some(jkt.clone())).await?;
+    let acteur = personne_id.unwrap_or(appareil_id).to_string();
+    auditer(&mut tx, Some(org), &acteur, "licence.activation",
+        json!({ "licence_id": licence_id, "appareil_id": appareil_id, "cle_suffixe": suffixe(&canon), "administrateur": personne_id.is_some() })).await?;
+    let jetons = match personne_id {
+        Some(personne_id) => {
+            let id = Identite { personne_id, organisation_id: Some(org), typ: TypePrincipal::Utilisateur, aud: Audience::Djedje, version_perm: 1 };
+            Some(ouvrir_session(&mut tx, &etat, &id, Some(jkt.clone())).await?)
+        }
+        None => None,
+    };
     tx.commit().await?;
 
     let jeton = jeton_licence(&etat, licence_id, org, appareil_id, &jkt, &empreinte_materielle, modules, expire_le);
@@ -220,8 +211,101 @@ pub async fn activer(
         appareil_id: appareil_id.to_string(),
         jeton_licence: jeton,
         reactivation: false,
-        jetons: Some(jetons),
+        jetons,
     })))
+}
+
+fn nom_valide(n: &str) -> bool {
+    !n.is_empty() && n.chars().count() <= 200
+}
+
+/// Administrateur saisi, contrôlé avant toute écriture.
+struct AdministrateurValide {
+    email: String,
+    nom: String,
+}
+
+impl AdministrateurValide {
+    fn depuis(a: &AdministrateurActivation) -> Resultat<Self> {
+        let nom = a.nom.trim();
+        if !nom_valide(nom) {
+            return Err(ErreurApi::new(CodeErreur::Validation, "Noms obligatoires (200 caractères au plus)."));
+        }
+        let email = normaliser_email(&a.email)?;
+        valider_mot_de_passe(&a.mot_de_passe)?;
+        Ok(Self { email, nom: nom.to_string() })
+    }
+}
+
+/// Crée l'administrateur d'une organisation (personne + rôle Administrateur).
+async fn creer_administrateur(c: &mut sqlx::PgConnection, etat: &Etat, org: Uuid, a: &AdministrateurValide, hache: &str) -> Resultat<Uuid> {
+    let personne_id = Uuid::now_v7();
+    let r = sqlx::query(
+        "INSERT INTO plateforme.personne (id, organisation_id, typ, email, hache_mdp, nom)
+         VALUES ($1, $2, 'utilisateur', $3, $4, $5)",
+    )
+    .bind(personne_id)
+    .bind(org)
+    .bind(&a.email)
+    .bind(hache)
+    .bind(&a.nom)
+    .execute(&mut *c)
+    .await;
+    if let Err(sqlx::Error::Database(e)) = &r {
+        if e.is_unique_violation() {
+            // La transaction de l'appelant est abandonnée avec cette erreur.
+            return Err(ErreurApi::new(CodeErreur::Validation, "Cette adresse e-mail est déjà utilisée."));
+        }
+    }
+    r?;
+    super::permission::provisionner_administrateur(c, &etat.cfg.registre, org, personne_id).await?;
+    Ok(personne_id)
+}
+
+/// `POST /licences/administrateur` — premier administrateur d'une
+/// organisation activée sans compte. Seul un appareil ACTIF de
+/// l'organisation (preuve DPoP de sa clé) peut le créer, une seule fois :
+/// dès qu'un utilisateur existe, la route est fermée pour l'organisation.
+/// Réponse : jetons de session liés à ce poste.
+pub async fn premier_administrateur(
+    State(etat): State<Arc<Etat>>,
+    ip: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    entetes: HeaderMap,
+    methode: Method,
+    uri: OriginalUri,
+    Corps(d): Corps<AdministrateurActivation>,
+) -> Resultat<(StatusCode, Json<stardust_contrat::auth::Jetons>)> {
+    etat.limiter("premier_administrateur_ip", &super::auth::ip_de(&ip), etat.cfg.limites.activation_ip)?;
+    let invalide = || ErreurApi::new(CodeErreur::PreuveAppareilInvalide, "Preuve d'appareil invalide.");
+    let preuve = preuve_optionnelle(&etat, &entetes, &methode, &uri)?.ok_or_else(invalide)?;
+    let admin = AdministrateurValide::depuis(&d)?;
+    let ligne: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT a.id, a.organisation_id FROM plateforme.appareil a
+           JOIN plateforme.licence l ON l.id = a.licence_id
+          WHERE a.jkt = $1 AND a.revoque_le IS NULL AND l.revoquee_le IS NULL AND l.expire_le > now()",
+    )
+    .bind(&preuve.jkt)
+    .fetch_optional(&etat.pool)
+    .await?;
+    let (appareil_id, org) = ligne.ok_or_else(invalide)?;
+    let hache = hacher(d.mot_de_passe.clone()).await?;
+
+    let mut tx = etat.pool.begin().await?;
+    // Une demande à la fois par organisation (verrou de transaction).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(org.to_string()).execute(&mut *tx).await?;
+    let deja: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM plateforme.personne WHERE organisation_id = $1 AND typ = 'utilisateur')")
+        .bind(org)
+        .fetch_one(&mut *tx)
+        .await?;
+    if deja {
+        return Err(ErreurApi::new(CodeErreur::PermissionRefusee, "Cette organisation a déjà un administrateur : connectez-vous avec son compte."));
+    }
+    let personne_id = creer_administrateur(&mut tx, etat.as_ref(), org, &admin, &hache).await?;
+    auditer(&mut tx, Some(org), &personne_id.to_string(), "licence.premier_administrateur", json!({ "appareil_id": appareil_id })).await?;
+    let id = Identite { personne_id, organisation_id: Some(org), typ: TypePrincipal::Utilisateur, aud: Audience::Djedje, version_perm: 1 };
+    let jetons = ouvrir_session(&mut tx, &etat, &id, Some(preuve.jkt.clone())).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(jetons)))
 }
 
 /// Clé non consommable : réactivation idempotente du MÊME appareil (même clé

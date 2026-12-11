@@ -131,6 +131,74 @@ fn d(a: &Appareil, jeton: &str, methode: &str, chemin: &str) -> Vec<(&'static st
 
 // ------------------------------------------------------------------ 8.6
 
+/// Activation sans compte, puis premier administrateur créé depuis le poste
+/// activé — et par lui seul, une seule fois.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn premier_administrateur_cree_une_seule_fois_par_le_poste_active() {
+    let e = etat().await;
+    let cle = licence(&e, "ok").await;
+    let a = Appareil::nouveau();
+    let mut corps = a.activation(&cle, &email());
+    corps.as_object_mut().unwrap().remove("administrateur");
+    let p = "/api/v1/licences/activer";
+    let (s, r) = appel(&e, "POST", p, Some(corps), &[("dpop", a.dpop("POST", p))]).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    assert!(r.get("jetons").is_none(), "aucune session sans administrateur");
+
+    let route = "/api/v1/licences/administrateur";
+    let admin = |courriel: &str| json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue", "nom": "Directeur" });
+    // sans preuve, ou preuve d'un appareil inconnu : refus
+    let (s, r) = appel(&e, "POST", route, Some(admin(&email())), &[]).await;
+    assert_eq!(r["code"], "preuve_appareil_invalide", "{s} {r}");
+    let intrus = Appareil::nouveau();
+    let (_, r) = appel(&e, "POST", route, Some(admin(&email())), &[("dpop", intrus.dpop("POST", route))]).await;
+    assert_eq!(r["code"], "preuve_appareil_invalide");
+    // mot de passe faible : refusé avant toute écriture
+    let mut faible = admin(&email());
+    faible["mot_de_passe"] = json!("court");
+    let (s, _) = appel(&e, "POST", route, Some(faible), &[("dpop", a.dpop("POST", route))]).await;
+    assert_ne!(s, StatusCode::CREATED);
+
+    // 40 demandes simultanées du poste activé : exactement une réussit
+    let mut taches = Vec::new();
+    let a = Arc::new(a);
+    for _ in 0..40 {
+        let (e, a, corps) = (e.clone(), a.clone(), admin(&email()));
+        taches.push(tokio::spawn(async move { appel(&e, "POST", route, Some(corps), &[("dpop", a.dpop("POST", route))]).await }));
+    }
+    let mut jetons = None;
+    let mut refus = 0;
+    for t in taches {
+        let (s, r) = t.await.unwrap();
+        match s {
+            StatusCode::CREATED => jetons = Some(r),
+            _ => {
+                assert_eq!(r["code"], "permission_refusee", "{s} {r}");
+                refus += 1;
+            }
+        }
+    }
+    assert_eq!(refus, 39);
+    let jeton = jetons.unwrap()["jeton_acces"].as_str().unwrap().to_string();
+    // la session est liée au poste : renouvellement de licence accepté
+    let (s, r) = appel(&e, "POST", "/api/v1/licences/jeton", None, &d(&a, &jeton, "POST", "/api/v1/licences/jeton")).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+}
+
+#[tokio::test]
+async fn premier_administrateur_refuse_si_l_organisation_en_a_deja_un() {
+    let e = etat().await;
+    let cle = licence(&e, "ok").await;
+    let a = Appareil::nouveau();
+    let (s, _) = activer(&e, &a, &cle, &email()).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let route = "/api/v1/licences/administrateur";
+    let corps = json!({ "email": email(), "mot_de_passe": "une phrase de passe longue", "nom": "Second" });
+    let (s, r) = appel(&e, "POST", route, Some(corps), &[("dpop", a.dpop("POST", route))]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
+    assert_eq!(r["code"], "permission_refusee");
+}
+
 #[tokio::test]
 async fn une_seconde_activation_est_refusee() {
     let e = etat().await;
