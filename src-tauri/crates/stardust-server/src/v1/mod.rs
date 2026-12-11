@@ -8,6 +8,7 @@ pub mod appareil;
 pub mod auth;
 pub mod crypto;
 pub mod erreur;
+pub mod fichier;
 pub mod licence;
 pub mod permission;
 pub mod principal;
@@ -38,6 +39,8 @@ pub struct Config {
     pub cle_chiffrement: Vec<u8>,
     pub registre: sync::Registre,
     pub limites: Limites,
+    /// Dossier des fichiers chiffrés.
+    pub dossier_fichiers: std::path::PathBuf,
     /// Fournisseur d'envoi des codes de récupération.
     pub expediteur: Arc<dyn recuperation::Expediteur>,
 }
@@ -142,6 +145,7 @@ impl Etat {
             cle_chiffrement,
             registre,
             limites: Limites::production(),
+            dossier_fichiers: std::env::var("STARDUST_DOSSIER_FICHIERS").map_err(|_| "variable STARDUST_DOSSIER_FICHIERS absente")?.into(),
             // Aucun fournisseur choisi pour l'instant (décision du propriétaire, D-14).
             expediteur: Arc::new(recuperation::ExpediteurAbsent),
         })
@@ -185,6 +189,9 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/api/v1/sync/etat", "appareil"),
     ("POST", "/api/v1/sync/pousser", "appareil"),
     ("GET", "/api/v1/sync/tirer", "appareil"),
+    ("GET", "/api/v1/sync/amorcage", "appareil"),
+    ("POST", "/api/v1/fichiers", "noyau.fichiers:deposer"),
+    ("GET", "/api/v1/fichiers/:empreinte", "noyau.fichiers:lire"),
 ];
 
 pub fn routeur(etat: Arc<Etat>) -> Router {
@@ -207,6 +214,9 @@ pub fn routeur(etat: Arc<Etat>) -> Router {
         .route("/sync/etat", get(sync::etat))
         .route("/sync/pousser", post(sync::pousser).layer(DefaultBodyLimit::max(8 << 20)))
         .route("/sync/tirer", get(sync::tirer))
+        .route("/sync/amorcage", get(sync::amorcage))
+        .route("/fichiers", post(fichier::deposer).layer(DefaultBodyLimit::max(8 << 20)))
+        .route("/fichiers/:empreinte", get(fichier::lire))
         .layer(DefaultBodyLimit::max(1 << 20));
     // Aucune couche CORS : aucune origine navigateur n'est admise (échec fermé, 5.6).
     Router::new()

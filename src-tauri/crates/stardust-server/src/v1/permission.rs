@@ -6,6 +6,7 @@ use super::principal::Principal;
 use super::Etat;
 use sqlx::PgConnection;
 use stardust_contrat::erreur::CodeErreur;
+use super::sync::Registre;
 use uuid::Uuid;
 
 /// Permissions déclarées par le noyau. Exiger une paire absente d'ici est une
@@ -14,6 +15,8 @@ pub const PERMISSIONS_NOYAU: &[(&str, &str)] = &[
     ("noyau.appareils", "enroler"),
     ("noyau.appareils", "revoquer"),
     ("noyau.roles", "gerer"),
+    ("noyau.fichiers", "deposer"),
+    ("noyau.fichiers", "lire"),
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -30,8 +33,16 @@ pub async fn fixer_organisation(c: &mut PgConnection, org: Uuid) -> Resultat<()>
 
 /// Vrai si la personne a la permission. Une attribution à la portée
 /// `organisation` couvre tout ; une attribution sur une unité ne vaut que pour elle.
-pub async fn a_permission(c: &mut PgConnection, org: Uuid, personne: Uuid, module: &str, action: &str, portee: Portee) -> Resultat<bool> {
-    if !PERMISSIONS_NOYAU.contains(&(module, action)) {
+pub async fn a_permission(
+    c: &mut PgConnection,
+    registre: &Registre,
+    org: Uuid,
+    personne: Uuid,
+    module: &str,
+    action: &str,
+    portee: Portee,
+) -> Resultat<bool> {
+    if !PERMISSIONS_NOYAU.contains(&(module, action)) && !registre.permission_declaree(module, action) {
         return Err(ErreurApi::interne(format!("permission non déclarée : {module}:{action}")));
     }
     let (genre, id) = match portee {
@@ -61,7 +72,7 @@ pub async fn a_permission(c: &mut PgConnection, org: Uuid, personne: Uuid, modul
 pub async fn exiger(etat: &Etat, p: &Principal, module: &str, action: &str, portee: Portee) -> Resultat<Uuid> {
     let Some(org) = p.organisation_id else { return Err(ErreurApi::introuvable()) };
     let mut tx = etat.pool.begin().await?;
-    let ok = a_permission(&mut tx, org, p.personne_id, module, action, portee).await?;
+    let ok = a_permission(&mut tx, &etat.cfg.registre, org, p.personne_id, module, action, portee).await?;
     tx.commit().await?;
     if !ok {
         return Err(ErreurApi::new(CodeErreur::PermissionRefusee, "Vous n'avez pas la permission de faire cette action."));
@@ -93,14 +104,22 @@ pub async fn a_un_role(c: &mut PgConnection, org: Uuid, personne: Uuid) -> Resul
         .await?)
 }
 
-/// Rôle « Administrateur » de l'organisation (toutes les permissions du
-/// noyau, explicitement — pas de joker), attribué au premier compte.
-pub async fn provisionner_administrateur(c: &mut PgConnection, org: Uuid, personne: Uuid) -> Resultat<()> {
+/// Rôle « Administrateur » de l'organisation : toutes les permissions
+/// déclarées (noyau + registre des entités), explicitement — pas de joker —,
+/// attribué au premier compte.
+pub async fn provisionner_administrateur(c: &mut PgConnection, registre: &Registre, org: Uuid, personne: Uuid) -> Resultat<()> {
     fixer_organisation(c, org).await?;
     let role = Uuid::now_v7();
     sqlx::query("INSERT INTO noyau.role (id, organisation_id, nom) VALUES ($1, $2, 'Administrateur')")
         .bind(role).bind(org).execute(&mut *c).await?;
-    for (module, action) in PERMISSIONS_NOYAU {
+    let mut paires: std::collections::BTreeSet<(String, String)> =
+        PERMISSIONS_NOYAU.iter().map(|(m, a)| (m.to_string(), a.to_string())).collect();
+    for e in registre.entites() {
+        for p in [&e.lecture, &e.ecriture] {
+            paires.insert((p.module.clone(), p.action.clone()));
+        }
+    }
+    for (module, action) in paires {
         sqlx::query("INSERT INTO noyau.role_permission (role_id, organisation_id, module, action) VALUES ($1, $2, $3, $4)")
             .bind(role).bind(org).bind(module).bind(action).execute(&mut *c).await?;
     }

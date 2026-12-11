@@ -178,7 +178,7 @@ pub async fn activer(
         }
     }
     r?;
-    super::permission::provisionner_administrateur(&mut tx, org, personne_id).await?;
+    super::permission::provisionner_administrateur(&mut tx, &etat.cfg.registre, org, personne_id).await?;
     // 3. Enregistrer l'appareil.
     let appareil_id = Uuid::now_v7();
     let r = sqlx::query(

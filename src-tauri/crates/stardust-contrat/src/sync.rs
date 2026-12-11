@@ -99,3 +99,22 @@ mod tests {
         assert!(serde_json::from_str::<Operation>(json).is_err());
     }
 }
+
+/// `GET /sync/amorcage?entite=<e>&curseur=<c>` — premier démarrage d'un poste.
+/// Après la dernière page, le client tire depuis `version_serveur`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReponseAmorcage {
+    pub elements: Vec<Changement>,
+    pub curseur_suivant: Option<String>,
+    pub version_serveur: i64,
+}
+
+/// `POST /fichiers` (corps : octets bruts).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FichierDepose {
+    /// SHA-256 du contenu, en hexadécimal.
+    pub empreinte: String,
+    pub taille: u64,
+}

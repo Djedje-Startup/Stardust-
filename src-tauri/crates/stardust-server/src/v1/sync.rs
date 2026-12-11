@@ -3,6 +3,7 @@
 //! la RLS forcée de `sync.*` interdit tout le reste.
 
 use super::auth::auditer;
+use super::permission::{a_permission, Portee};
 use super::erreur::{ErreurApi, Resultat};
 use super::principal::PrincipalAppareil;
 use super::{Corps, Etat};
@@ -37,33 +38,117 @@ impl RegleConflit {
     }
 }
 
-/// Registre des entités synchronisables (9.4). Une entité absente est refusée.
-#[derive(Debug, Default, Clone)]
-pub struct Registre(HashMap<String, RegleConflit>);
-
-#[derive(Deserialize)]
+/// Permission `(module, action)` exigée pour lire ou écrire une entité.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EntreeRegistre {
-    nom: String,
-    regle: RegleConflit,
+pub struct Permission {
+    pub module: String,
+    pub action: String,
 }
+
+impl Permission {
+    pub fn new(module: &str, action: &str) -> Self {
+        Self { module: module.into(), action: action.into() }
+    }
+}
+
+/// Lien vers une entité parente : `champ` de `donnees` porte l'identifiant du parent.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Parent {
+    pub champ: String,
+    pub entite: String,
+}
+
+/// Déclaration d'une entité (9.4) : nom, règle de conflit, parents,
+/// permissions de lecture et d'écriture.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntiteDeclaree {
+    pub nom: String,
+    pub regle: RegleConflit,
+    #[serde(default)]
+    pub parents: Vec<Parent>,
+    pub lecture: Permission,
+    pub ecriture: Permission,
+}
+
+impl EntiteDeclaree {
+    pub fn new(nom: &str, regle: RegleConflit, lecture: (&str, &str), ecriture: (&str, &str)) -> Self {
+        Self { nom: nom.into(), regle, parents: Vec::new(), lecture: Permission::new(lecture.0, lecture.1), ecriture: Permission::new(ecriture.0, ecriture.1) }
+    }
+    pub fn parent(mut self, champ: &str, entite: &str) -> Self {
+        self.parents.push(Parent { champ: champ.into(), entite: entite.into() });
+        self
+    }
+}
+
+/// Registre des entités synchronisables. Une entité absente est refusée ;
+/// ajouter une entité ne touche pas au moteur.
+#[derive(Debug, Default, Clone)]
+pub struct Registre(HashMap<String, EntiteDeclaree>);
 
 impl Registre {
     pub fn depuis_json(texte: &str) -> Result<Self, String> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fichier {
-            entites: Vec<EntreeRegistre>,
+            entites: Vec<EntiteDeclaree>,
         }
         let f: Fichier = serde_json::from_str(texte).map_err(|e| format!("registre des entités : {e}"))?;
-        Ok(Self(f.entites.into_iter().map(|e| (e.nom, e.regle)).collect()))
+        let mut r = Self::default();
+        for e in f.entites {
+            r = r.declarer(e);
+        }
+        r.valider()?;
+        Ok(r)
     }
-    pub fn declarer(mut self, nom: &str, regle: RegleConflit) -> Self {
-        self.0.insert(nom.to_string(), regle);
+
+    pub fn declarer(mut self, e: EntiteDeclaree) -> Self {
+        self.0.insert(e.nom.clone(), e);
         self
     }
-    fn regle(&self, nom: &str) -> Option<RegleConflit> {
-        self.0.get(nom).copied()
+
+    /// Tout parent est déclaré et le graphe est sans cycle (ordre topologique possible).
+    pub fn valider(&self) -> Result<(), String> {
+        for e in self.0.values() {
+            for p in &e.parents {
+                if !self.0.contains_key(&p.entite) {
+                    return Err(format!("registre : {} dépend de {}, non déclarée", e.nom, p.entite));
+                }
+            }
+        }
+        let mut etat: HashMap<&str, u8> = HashMap::new();
+        fn visiter<'a>(r: &'a Registre, n: &'a str, etat: &mut HashMap<&'a str, u8>) -> Result<(), String> {
+            match etat.get(n) {
+                Some(2) => return Ok(()),
+                Some(1) => return Err(format!("registre : cycle de dépendances autour de {n}")),
+                _ => {}
+            }
+            etat.insert(n, 1);
+            for p in &r.0[n].parents {
+                visiter(r, &p.entite, etat)?;
+            }
+            etat.insert(n, 2);
+            Ok(())
+        }
+        for n in self.0.keys() {
+            visiter(self, n, &mut etat)?;
+        }
+        Ok(())
+    }
+
+    pub fn entite(&self, nom: &str) -> Option<&EntiteDeclaree> {
+        self.0.get(nom)
+    }
+
+    pub fn entites(&self) -> impl Iterator<Item = &EntiteDeclaree> {
+        self.0.values()
+    }
+
+    /// Vrai si la paire est déclarée par une entité du registre.
+    pub fn permission_declaree(&self, module: &str, action: &str) -> bool {
+        self.0.values().any(|e| [&e.lecture, &e.ecriture].iter().any(|p| p.module == module && p.action == action))
     }
 }
 
@@ -122,7 +207,19 @@ pub async fn pousser(State(etat): State<Arc<Etat>>, a: PrincipalAppareil, Corps(
         .await?;
 
     let mut resultats = Vec::with_capacity(d.operations.len());
+    let mut droits: HashMap<Permission, bool> = HashMap::new();
     for op in &d.operations {
+        // Permission d'écriture de l'entité (calculée une fois par lot).
+        if let Some(ent) = etat.cfg.registre.entite(&op.entite) {
+            if !droits.contains_key(&ent.ecriture) {
+                let ok = a_permission(&mut tx, &etat.cfg.registre, org, a.principal.personne_id, &ent.ecriture.module, &ent.ecriture.action, Portee::Organisation).await?;
+                droits.insert(ent.ecriture.clone(), ok);
+            }
+            if !droits[&ent.ecriture] {
+                resultats.push(rejet(op, "permission_refusee", "Vous n'avez pas la permission d'écrire ces données."));
+                continue;
+            }
+        }
         sqlx::query("SAVEPOINT op").execute(&mut *tx).await?;
         match appliquer(&etat, &mut tx, org, &a, op, &mut version).await {
             Ok(r) => {
@@ -175,9 +272,10 @@ async fn appliquer(
         return Ok(ResultatOperation::DejaApplique { op_id: op.op_id.clone() });
     }
     // 2. Entité déclarée.
-    let Some(regle) = etat.cfg.registre.regle(&op.entite) else {
+    let Some(declaree) = etat.cfg.registre.entite(&op.entite) else {
         return Ok(rejet(op, "entite_inconnue", "Entité non synchronisable."));
     };
+    let regle = declaree.regle;
     // 3. Organisation : celle du jeton, jamais celle des données.
     if organisation_incoherente(&op.donnees, org) {
         auditer(c, Some(org), &a.principal.personne_id.to_string(), "sync.organisation_incoherente",
@@ -186,6 +284,31 @@ async fn appliquer(
     }
     if !op.donnees.is_object() {
         return Ok(rejet(op, "requete_invalide", "Les données doivent être un objet."));
+    }
+    // Parents : un enfant dont le parent n'est pas encore reçu est différé
+    // (renvoyé au lot suivant, jamais perdu).
+    if op.operation == NatureOperation::Upsert {
+        for p in &declaree.parents {
+            let id_parent = match op.donnees.get(&p.champ) {
+                None | Some(Value::Null) => continue,
+                Some(Value::String(s)) => match Uuid::parse_str(s) {
+                    Ok(u) => u,
+                    Err(_) => return Ok(rejet(op, "requete_invalide", "Identifiant de parent invalide.")),
+                },
+                Some(_) => return Ok(rejet(op, "requete_invalide", "Identifiant de parent invalide.")),
+            };
+            let present: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM sync.donnees WHERE organisation_id = $1 AND entite = $2 AND entite_id = $3 AND NOT supprime)",
+            )
+            .bind(org)
+            .bind(&p.entite)
+            .bind(id_parent)
+            .fetch_one(&mut *c)
+            .await?;
+            if !present {
+                return Ok(ResultatOperation::Differe { op_id: op.op_id.clone(), raison: format!("parent_absent:{}", p.entite) });
+            }
+        }
     }
     // 4. Conflit : la version connue du client doit être la version courante.
     let courant: Option<(i64, Value)> = sqlx::query_as(
@@ -252,13 +375,16 @@ pub struct ParamsTirer {
 pub async fn tirer(State(etat): State<Arc<Etat>>, a: PrincipalAppareil, Query(p): Query<ParamsTirer>) -> Resultat<Json<ReponseTirer>> {
     let limite = p.limite.unwrap_or(500).clamp(1, 500);
     let mut tx = transaction_org(&etat, a.organisation_id).await?;
+    let lisibles = entites_lisibles(&etat, &mut tx, &a).await?;
     let lignes: Vec<(String, Uuid, i64, bool, Value)> = sqlx::query_as(
         "SELECT entite, entite_id, version_serveur, supprime, donnees FROM sync.donnees
-          WHERE organisation_id = $1 AND version_serveur > $2 ORDER BY version_serveur LIMIT $3",
+          WHERE organisation_id = $1 AND version_serveur > $2 AND entite = ANY($4)
+          ORDER BY version_serveur LIMIT $3",
     )
     .bind(a.organisation_id)
     .bind(p.depuis.max(0))
     .bind(limite + 1)
+    .bind(&lisibles)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -272,6 +398,67 @@ pub async fn tirer(State(etat): State<Arc<Etat>>, a: PrincipalAppareil, Query(p)
     Ok(Json(ReponseTirer { elements, curseur_suivant, encore }))
 }
 
+/// Entités que l'utilisateur a le droit de lire (filtrage de la descente).
+async fn entites_lisibles(etat: &Etat, c: &mut PgConnection, a: &PrincipalAppareil) -> Resultat<Vec<String>> {
+    let mut droits: HashMap<Permission, bool> = HashMap::new();
+    let mut lisibles = Vec::new();
+    for e in etat.cfg.registre.entites() {
+        if !droits.contains_key(&e.lecture) {
+            let ok = a_permission(&mut *c, &etat.cfg.registre, a.organisation_id, a.principal.personne_id, &e.lecture.module, &e.lecture.action, Portee::Organisation).await?;
+            droits.insert(e.lecture.clone(), ok);
+        }
+        if droits[&e.lecture] {
+            lisibles.push(e.nom.clone());
+        }
+    }
+    Ok(lisibles)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamsAmorcage {
+    pub entite: String,
+    pub curseur: Option<String>,
+    pub limite: Option<i64>,
+}
+
+/// `GET /sync/amorcage?entite=<e>&curseur=<c>` — état courant d'une entité,
+/// paginé par identifiant, suppressions comprises.
+pub async fn amorcage(State(etat): State<Arc<Etat>>, a: PrincipalAppareil, Query(p): Query<ParamsAmorcage>) -> Resultat<Json<ReponseAmorcage>> {
+    let limite = p.limite.unwrap_or(500).clamp(1, 500);
+    let apres = match &p.curseur {
+        Some(c) => Uuid::parse_str(c).map_err(|_| ErreurApi::invalide("Curseur invalide."))?,
+        None => Uuid::nil(),
+    };
+    let mut tx = transaction_org(&etat, a.organisation_id).await?;
+    if !entites_lisibles(&etat, &mut tx, &a).await?.contains(&p.entite) {
+        return Err(ErreurApi::introuvable());
+    }
+    let version: i64 = sqlx::query_scalar("SELECT coalesce((SELECT version FROM sync.compteur WHERE organisation_id = $1), 0)")
+        .bind(a.organisation_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let lignes: Vec<(Uuid, i64, bool, Value)> = sqlx::query_as(
+        "SELECT entite_id, version_serveur, supprime, donnees FROM sync.donnees
+          WHERE organisation_id = $1 AND entite = $2 AND entite_id > $3 ORDER BY entite_id LIMIT $4",
+    )
+    .bind(a.organisation_id)
+    .bind(&p.entite)
+    .bind(apres)
+    .bind(limite + 1)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let encore = lignes.len() as i64 > limite;
+    let elements: Vec<Changement> = lignes
+        .into_iter()
+        .take(limite as usize)
+        .map(|(id, v, supprime, donnees)| Changement { entite: p.entite.clone(), entite_id: id.to_string(), version_serveur: v, supprime, donnees })
+        .collect();
+    let curseur_suivant = if encore { elements.last().map(|c| c.entite_id.clone()) } else { None };
+    Ok(Json(ReponseAmorcage { elements, curseur_suivant, version_serveur: version }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +470,16 @@ mod tests {
         assert!(!organisation_incoherente(&json!({ "id_etablissement": org.to_string() }), org));
         assert!(organisation_incoherente(&json!({ "id_etablissement": Uuid::now_v7().to_string() }), org));
         assert!(organisation_incoherente(&json!({ "organisation_id": 12 }), org));
+    }
+
+    #[test]
+    fn le_registre_refuse_un_parent_inconnu_et_un_cycle() {
+        let l = ("m.x", "lire");
+        let a = EntiteDeclaree::new("a", RegleConflit::LocalGagne, l, l);
+        let b = EntiteDeclaree::new("b", RegleConflit::LocalGagne, l, l).parent("id_a", "a");
+        assert!(Registre::default().declarer(a.clone()).declarer(b.clone()).valider().is_ok());
+        assert!(Registre::default().declarer(b.clone()).valider().is_err(), "parent non déclaré");
+        let a_cyclique = a.parent("id_b", "b");
+        assert!(Registre::default().declarer(a_cyclique).declarer(b).valider().is_err(), "cycle");
     }
 }

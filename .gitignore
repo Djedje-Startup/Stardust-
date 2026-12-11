@@ -30,3 +30,6 @@ dist-ssr
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+
+# Fichiers chiffrés du serveur v1 (développement)
+/src-tauri/donnees-v1/

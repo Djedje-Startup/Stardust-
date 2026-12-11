@@ -9,7 +9,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use stardust_contrat::licence::cle;
 use stardust_server::v1::crypto::{self, Signataire};
-use stardust_server::v1::sync::{Registre, RegleConflit};
+use stardust_server::v1::sync::{EntiteDeclaree, Registre, RegleConflit};
 use stardust_server::v1::recuperation::ExpediteurMemoire;
 use stardust_server::v1::{routeur, Config, Etat, Limites};
 use std::sync::Arc;
@@ -34,10 +34,22 @@ async fn etat_avec(limites: Limites) -> Arc<Etat> {
         cle_chiffrement: crypto::aleatoire::<32>().to_vec(),
         limites,
         expediteur: Arc::new(ExpediteurMemoire::default()),
-        registre: Registre::default()
-            .declarer("essai.saisie", RegleConflit::LocalGagne)
-            .declarer("essai.reference", RegleConflit::ServeurGagne),
+        registre: registre(),
+        dossier_fichiers: std::env::temp_dir().join("stardust-v1-essais"),
     })
+}
+
+const LIRE_SAISIE: (&str, &str) = ("essai.saisie", "lire");
+const ECRIRE_SAISIE: (&str, &str) = ("essai.saisie", "ecrire");
+const LIRE_REF: (&str, &str) = ("essai.reference", "lire");
+
+fn registre() -> Registre {
+    let r = Registre::default()
+        .declarer(EntiteDeclaree::new("essai.reference", RegleConflit::ServeurGagne, LIRE_REF, ("essai.reference", "ecrire")))
+        .declarer(EntiteDeclaree::new("essai.saisie", RegleConflit::LocalGagne, LIRE_SAISIE, ECRIRE_SAISIE))
+        .declarer(EntiteDeclaree::new("essai.detail", RegleConflit::LocalGagne, LIRE_SAISIE, ECRIRE_SAISIE).parent("id_saisie", "essai.saisie"));
+    r.valider().unwrap();
+    r
 }
 
 /// Insère une licence et rend sa clé en clair. `etat_cle` : "ok", "expiree", "revoquee".
@@ -468,7 +480,10 @@ use stardust_server::v1::permission::{a_permission, Portee};
 
 /// Crée dans `org` un compte (mot de passe connu) ; avec `role` = Some(permissions), lui
 /// attribue un rôle portant ces permissions sur la portée donnée.
-async fn compte(e: &Etat, org: &str, role: Option<(&[(&str, &str)], &str, Option<Uuid>)>) -> (Uuid, String) {
+/// Rôle à attribuer : permissions, portée, identifiant de portée.
+type RoleEssai<'a> = (&'a [(&'a str, &'a str)], &'a str, Option<Uuid>);
+
+async fn compte(e: &Etat, org: &str, role: Option<RoleEssai<'_>>) -> (Uuid, String) {
     let org = Uuid::parse_str(org).unwrap();
     let (id, courriel) = (Uuid::now_v7(), email());
     let hache = stardust_server::v1::auth::hacher("une phrase de passe longue".into()).await.unwrap();
@@ -522,14 +537,14 @@ async fn une_permission_sur_une_unite_ne_vaut_que_pour_elle() {
     let (personne, _) = compte(&e, org, Some((&[("noyau.appareils", "enroler")], "unite", Some(u)))).await;
     let org = Uuid::parse_str(org).unwrap();
     let mut tx = e.pool.begin().await.unwrap();
-    assert!(a_permission(&mut tx, org, personne, "noyau.appareils", "enroler", Portee::Unite(u)).await.unwrap());
-    assert!(!a_permission(&mut tx, org, personne, "noyau.appareils", "enroler", Portee::Unite(v)).await.unwrap());
-    assert!(!a_permission(&mut tx, org, personne, "noyau.appareils", "enroler", Portee::Organisation).await.unwrap());
-    assert!(!a_permission(&mut tx, org, personne, "noyau.appareils", "revoquer", Portee::Unite(u)).await.unwrap());
+    assert!(a_permission(&mut tx, &e.cfg.registre, org, personne, "noyau.appareils", "enroler", Portee::Unite(u)).await.unwrap());
+    assert!(!a_permission(&mut tx, &e.cfg.registre, org, personne, "noyau.appareils", "enroler", Portee::Unite(v)).await.unwrap());
+    assert!(!a_permission(&mut tx, &e.cfg.registre, org, personne, "noyau.appareils", "enroler", Portee::Organisation).await.unwrap());
+    assert!(!a_permission(&mut tx, &e.cfg.registre, org, personne, "noyau.appareils", "revoquer", Portee::Unite(u)).await.unwrap());
     // une permission non déclarée est une erreur, pas un refus silencieux
-    assert!(a_permission(&mut tx, org, personne, "noyau.appareils", "pirater", Portee::Unite(u)).await.is_err());
+    assert!(a_permission(&mut tx, &e.cfg.registre, org, personne, "noyau.appareils", "pirater", Portee::Unite(u)).await.is_err());
     // la permission d'une autre organisation n'existe pas pour celle-ci
-    assert!(!a_permission(&mut tx, Uuid::now_v7(), personne, "noyau.appareils", "enroler", Portee::Unite(u)).await.unwrap());
+    assert!(!a_permission(&mut tx, &e.cfg.registre, Uuid::now_v7(), personne, "noyau.appareils", "enroler", Portee::Unite(u)).await.unwrap());
 }
 
 #[tokio::test]
@@ -617,6 +632,7 @@ async fn recuperation_de_compte_complete_et_sure() {
         limites: Limites::default(),
         expediteur: expediteur.clone(),
         registre: Registre::default(),
+        dossier_fichiers: std::env::temp_dir().join("stardust-v1-essais"),
     });
     let courriel = email();
     let (_, r) = activer(&e, &Appareil::nouveau(), &licence(&e, "ok").await, &courriel).await;
@@ -663,8 +679,134 @@ async fn un_compte_plateforme_ne_peut_pas_etre_recupere() {
         limites: Limites::default(),
         expediteur: expediteur.clone(),
         registre: Registre::default(),
+        dossier_fichiers: std::env::temp_dir().join("stardust-v1-essais"),
     });
     let (courriel, _) = admin_plateforme(&e).await;
     assert_eq!(appel(&e, "POST", "/api/v1/recuperation/demarrer", Some(json!({ "email": courriel })), &[]).await.0, StatusCode::ACCEPTED);
     assert!(expediteur.0.lock().unwrap().is_empty(), "aucun code pour un compte plateforme");
+}
+
+// ------------------------------------------------------------------ 9 (suite)
+
+/// Compte de l'organisation connecté depuis le poste `a` (jeton lié au poste).
+async fn compte_sur_poste(e: &Arc<Etat>, org: &str, a: &Appareil, permissions: &[(&str, &str)]) -> String {
+    let (_, courriel) = compte(e, org, Some((permissions, "organisation", None))).await;
+    let p = "/api/v1/auth/connexion";
+    let (s, r) = appel(e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[("dpop", a.dpop("POST", p))]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    r["jeton_acces"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn un_enfant_sans_parent_est_differe_puis_applique() {
+    let e = etat().await;
+    let a = Appareil::nouveau();
+    let (_, r) = activer(&e, &a, &licence(&e, "ok").await, &email()).await;
+    let j = r["jetons"]["jeton_acces"].as_str().unwrap().to_string();
+    let (parent, enfant) = (Uuid::now_v7(), Uuid::now_v7());
+    let o_enfant = op("essai.detail", enfant, 0, json!({ "id_saisie": parent.to_string() }));
+    let (_, r) = pousser(&e, &j, &a, vec![o_enfant.clone()]).await;
+    assert_eq!(r["resultats"][0]["statut"], "differe", "{r}");
+    assert_eq!(r["resultats"][0]["raison"], "parent_absent:essai.saisie");
+    // le même lot, parent d'abord : tout passe (l'enfant différé n'a pas été enregistré)
+    let (_, r) = pousser(&e, &j, &a, vec![op("essai.saisie", parent, 0, json!({})), o_enfant]).await;
+    assert_eq!(r["resultats"][0]["statut"], "applique", "{r}");
+    assert_eq!(r["resultats"][1]["statut"], "applique", "{r}");
+}
+
+#[tokio::test]
+async fn la_descente_est_filtree_par_les_permissions_de_lecture() {
+    let e = etat().await;
+    let a = Appareil::nouveau();
+    let (_, r) = activer(&e, &a, &licence(&e, "ok").await, &email()).await;
+    let org = r["organisation_id"].as_str().unwrap().to_string();
+    let j_admin = r["jetons"]["jeton_acces"].as_str().unwrap().to_string();
+    let (s1, s2) = (Uuid::now_v7(), Uuid::now_v7());
+    let (_, r) = pousser(&e, &j_admin, &a, vec![
+        op("essai.saisie", s1, 0, json!({ "v": 1 })),
+        op("essai.reference", s2, 0, json!({ "v": 2 })),
+    ]).await;
+    assert!(r["resultats"].as_array().unwrap().iter().all(|x| x["statut"] == "applique"), "{r}");
+
+    // un compte qui ne lit que les références ne reçoit pas les saisies…
+    let j_ref = compte_sur_poste(&e, &org, &a, &[LIRE_REF]).await;
+    let pt = "/api/v1/sync/tirer?depuis=0";
+    let (_, r) = appel(&e, "GET", pt, None, &d(&a, &j_ref, "GET", pt)).await;
+    let entites: Vec<&str> = r["elements"].as_array().unwrap().iter().map(|c| c["entite"].as_str().unwrap()).collect();
+    assert_eq!(entites, vec!["essai.reference"]);
+    // …ni par l'amorçage, et ne peut pas en écrire
+    let pa = "/api/v1/sync/amorcage?entite=essai.saisie";
+    assert_eq!(appel(&e, "GET", pa, None, &d(&a, &j_ref, "GET", pa)).await.0, StatusCode::NOT_FOUND);
+    let (_, r) = pousser(&e, &j_ref, &a, vec![op("essai.saisie", Uuid::now_v7(), 0, json!({}))]).await;
+    assert_eq!(r["resultats"][0]["code"], "permission_refusee");
+}
+
+#[tokio::test]
+async fn amorcage_pagine_puis_bascule_sur_le_curseur() {
+    let e = etat().await;
+    let a = Appareil::nouveau();
+    let (_, r) = activer(&e, &a, &licence(&e, "ok").await, &email()).await;
+    let j = r["jetons"]["jeton_acces"].as_str().unwrap().to_string();
+    let ops: Vec<Value> = (0..5).map(|i| op("essai.saisie", Uuid::now_v7(), 0, json!({ "i": i }))).collect();
+    pousser(&e, &j, &a, ops).await;
+    let mut vus = 0;
+    let mut curseur: Option<String> = None;
+    let version = loop {
+        let chemin = match &curseur {
+            Some(c) => format!("/api/v1/sync/amorcage?entite=essai.saisie&limite=2&curseur={c}"),
+            None => "/api/v1/sync/amorcage?entite=essai.saisie&limite=2".to_string(),
+        };
+        let (s, r) = appel(&e, "GET", &chemin, None, &d(&a, &j, "GET", &chemin)).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        vus += r["elements"].as_array().unwrap().len();
+        match r["curseur_suivant"].as_str() {
+            Some(c) => curseur = Some(c.to_string()),
+            None => break r["version_serveur"].as_i64().unwrap(),
+        }
+    };
+    assert_eq!(vus, 5);
+    // bascule : rien de nouveau depuis la version de référence
+    let pt = format!("/api/v1/sync/tirer?depuis={version}");
+    let (_, r) = appel(&e, "GET", &pt, None, &d(&a, &j, "GET", &pt)).await;
+    assert_eq!(r["elements"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn fichiers_chiffres_et_cloisonnes() {
+    let e = etat().await;
+    let (a, b) = (Appareil::nouveau(), Appareil::nouveau());
+    let (_, ra) = activer(&e, &a, &licence(&e, "ok").await, &email()).await;
+    let (_, rb) = activer(&e, &b, &licence(&e, "ok").await, &email()).await;
+    let (ja, jb) = (ra["jetons"]["jeton_acces"].as_str().unwrap(), rb["jetons"]["jeton_acces"].as_str().unwrap());
+    let contenu = format!("pièce jointe {}", Uuid::now_v7());
+    let p = "/api/v1/fichiers";
+    let mut h = d(&a, ja, "POST", p);
+    h.push(("content-type", "application/octet-stream".into()));
+    let rep = routeur(e.clone()).oneshot({
+        let mut r = Request::builder().method("POST").uri(p);
+        for (k, v) in &h { r = r.header(*k, v); }
+        r.body(Body::from(contenu.clone())).unwrap()
+    }).await.unwrap();
+    assert_eq!(rep.status(), StatusCode::CREATED);
+    let r: Value = serde_json::from_slice(&axum::body::to_bytes(rep.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let empreinte = r["empreinte"].as_str().unwrap().to_string();
+
+    // au repos : chiffré (le clair n'apparaît pas sur le disque)
+    let org = ra["organisation_id"].as_str().unwrap();
+    let disque = std::fs::read(e.cfg.dossier_fichiers.join("org").join(org).join(&empreinte[..2]).join(&empreinte)).unwrap();
+    assert!(!disque.windows(contenu.len()).any(|w| w == contenu.as_bytes()));
+
+    // relu par A, à l'identique
+    let pl = format!("/api/v1/fichiers/{empreinte}");
+    let rep = routeur(e.clone()).oneshot({
+        let mut r = Request::builder().method("GET").uri(&pl);
+        for (k, v) in d(&a, ja, "GET", &pl) { r = r.header(k, v); }
+        r.body(Body::empty()).unwrap()
+    }).await.unwrap();
+    assert_eq!(rep.status(), StatusCode::OK);
+    assert_eq!(axum::body::to_bytes(rep.into_body(), 1 << 20).await.unwrap(), contenu.as_bytes());
+    // introuvable pour B, et chemin piégé refusé
+    assert_eq!(appel(&e, "GET", &pl, None, &d(&b, jb, "GET", &pl)).await.0, StatusCode::NOT_FOUND);
+    let piege = "/api/v1/fichiers/..%2F..%2Fetc";
+    assert_eq!(appel(&e, "GET", piege, None, &d(&a, ja, "GET", piege)).await.0, StatusCode::NOT_FOUND);
 }
