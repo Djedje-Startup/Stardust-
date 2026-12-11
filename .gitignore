@@ -22,3 +22,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Secrets et bases locales : jamais suivis (B1, 2026-12-11)
+.env
+**/.env
+!**/.env.example
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
