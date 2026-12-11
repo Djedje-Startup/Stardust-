@@ -290,12 +290,16 @@ async fn appliquer(
     // (renvoyé au lot suivant, jamais perdu).
     if op.operation == NatureOperation::Upsert {
         for p in &declaree.parents {
+            // Même dérivation que pour l'entité elle-même (contrat) : la valeur
+            // de la clé du parent, UUID ou non.
             let id_parent = match op.donnees.get(&p.champ) {
                 None | Some(Value::Null) => continue,
-                Some(Value::String(s)) => match Uuid::parse_str(s) {
-                    Ok(u) => u,
-                    Err(_) => return Ok(rejet(op, "requete_invalide", "Identifiant de parent invalide.")),
-                },
+                Some(v @ (Value::String(_) | Value::Number(_))) => {
+                    match Uuid::parse_str(&stardust_contrat::sync::identifiant_entite(&p.entite, std::slice::from_ref(v))) {
+                        Ok(u) => u,
+                        Err(_) => return Ok(rejet(op, "requete_invalide", "Identifiant de parent invalide.")),
+                    }
+                }
                 Some(_) => return Ok(rejet(op, "requete_invalide", "Identifiant de parent invalide.")),
             };
             let present: bool = sqlx::query_scalar(
