@@ -2,6 +2,23 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Espace de noms des identifiants d'entité dérivés (UUID v5). Ne jamais changer.
+pub const ESPACE_IDENTIFIANTS: uuid::Uuid = uuid::Uuid::from_u128(0x6a1c_4f2e_9b7d_5e30_8c41_d2f6_a9b8_0e17);
+
+/// Identifiant d'entité échangé avec le serveur, calculé de la même façon par
+/// tous les clients : la clé primaire elle-même si elle est unique et que
+/// c'est un UUID ; sinon un UUID v5 déterministe de `entite` + tableau JSON
+/// des valeurs de la clé (clés composées, clés non UUID).
+pub fn identifiant_entite(entite: &str, cle: &[serde_json::Value]) -> String {
+    if let [serde_json::Value::String(s)] = cle {
+        if let Ok(u) = uuid::Uuid::parse_str(s) {
+            return u.to_string();
+        }
+    }
+    let texte = format!("{entite}\u{1f}{}", serde_json::Value::Array(cle.to_vec()));
+    uuid::Uuid::new_v5(&ESPACE_IDENTIFIANTS, texte.as_bytes()).to_string()
+}
+
 /// Nature d'une opération poussée.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +101,17 @@ pub struct EtatSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l_identifiant_d_entite_est_stable_et_distingue_les_entites() {
+        let u = "0190b6a4-1c2d-7e3f-8a9b-0c1d2e3f4a5b";
+        assert_eq!(identifiant_entite("a", &[serde_json::json!(u)]), u);
+        let k = [serde_json::json!("x"), serde_json::json!("y")];
+        assert_eq!(identifiant_entite("a", &k), identifiant_entite("a", &k));
+        assert_ne!(identifiant_entite("a", &k), identifiant_entite("b", &k));
+        // valeur fixée (calculée indépendamment, en Python) : le calcul ne doit jamais changer
+        assert_eq!(identifiant_entite("a", &k), "728dc9df-8955-5b95-8c4c-11621114894b");
+    }
 
     #[test]
     fn un_resultat_porte_son_statut() {
