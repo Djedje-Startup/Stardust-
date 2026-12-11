@@ -66,6 +66,16 @@ pub struct ReclamationsAcces {
     pub exp: i64,
     /// Version des permissions.
     pub pv: i64,
+    /// Liaison à la clé d'appareil (RFC 9449) ; présente pour DjeDje.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnf: Option<Confirmation>,
+}
+
+/// `cnf` : empreinte RFC 7638 de la clé publique de l'appareil.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Confirmation {
+    pub jkt: String,
 }
 
 /// `GET /auth/moi`

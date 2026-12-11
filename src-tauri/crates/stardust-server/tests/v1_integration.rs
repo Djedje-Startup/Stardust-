@@ -1,0 +1,380 @@
+//! Tests du serveur v1 sur PostgreSQL RÉEL (base `stardust_dev`, rôle
+//! `stardust_app`). Spécification 8.6 (licences), 5.2 (jetons), 9 (sync).
+//! Chaque test crée ses propres données (identifiants uniques) : le rôle
+//! applicatif n'a pas le droit de supprimer.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::{json, Value};
+use stardust_contrat::licence::cle;
+use stardust_server::v1::crypto::{self, Signataire};
+use stardust_server::v1::sync::{Registre, RegleConflit};
+use stardust_server::v1::{routeur, Config, Etat};
+use std::sync::Arc;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const URL: &str = "http://test";
+
+async fn etat() -> Arc<Etat> {
+    dotenv::from_path("../../.env").ok();
+    let url = std::env::var("DATABASE_URL_V1_APP").expect("DATABASE_URL_V1_APP (voir scripts/roles_dev.sql)");
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(30).connect(&url).await.expect("PostgreSQL");
+    Etat::new(pool, Config {
+        url_publique: URL.into(),
+        cle_jetons: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
+        cle_licences: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
+        cle_hmac_licences: crypto::aleatoire::<32>().to_vec(),
+        registre: Registre::default()
+            .declarer("essai.saisie", RegleConflit::LocalGagne)
+            .declarer("essai.reference", RegleConflit::ServeurGagne),
+    })
+}
+
+/// Insère une licence et rend sa clé en clair. `etat_cle` : "ok", "expiree", "revoquee".
+async fn licence(e: &Etat, etat_cle: &str) -> String {
+    let v: [u8; 25] = crypto::aleatoire::<25>().map(|o| o % 32);
+    let cle = cle::formater(&v);
+    let canon = cle::normaliser(&cle).unwrap();
+    let (expire, revoquee) = match etat_cle {
+        "expiree" => ("now() - interval '1 day'", "NULL"),
+        "revoquee" => ("now() + interval '1 year'", "now()"),
+        _ => ("now() + interval '1 year'", "NULL"),
+    };
+    sqlx::query(&format!(
+        "INSERT INTO plateforme.licence (id, cle_empreinte, cle_suffixe, offre, modules, appareils_max, expire_le, revoquee_le)
+         VALUES ($1, $2, $3, 'essai', ARRAY['noyau','module_a'], 3, {expire}, {revoquee})"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(crypto::empreinte_cle_licence(&e.cfg.cle_hmac_licences, &canon))
+    .bind(&canon[22..])
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    cle
+}
+
+struct Appareil {
+    paire: Ed25519KeyPair,
+    empreinte: [u8; 32],
+}
+
+impl Appareil {
+    fn nouveau() -> Self {
+        Self { paire: Ed25519KeyPair::from_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(), empreinte: crypto::aleatoire::<32>() }
+    }
+    fn dpop(&self, methode: &str, chemin: &str) -> String {
+        crypto::creer_dpop(&self.paire, methode, &format!("{URL}{chemin}"), chrono::Utc::now().timestamp())
+    }
+    fn activation(&self, cle: &str, email: &str) -> Value {
+        json!({
+            "cle": cle,
+            "appareil": { "cle_publique": crypto::b64(self.paire.public_key().as_ref()),
+                          "empreinte_materielle": crypto::b64(&self.empreinte), "nom": "Poste 1" },
+            "organisation": { "nom": format!("Organisation {email}") },
+            "administrateur": { "email": email, "mot_de_passe": "une phrase de passe longue", "nom": "Admin" }
+        })
+    }
+}
+
+fn email() -> String {
+    format!("essai-{}@exemple.test", Uuid::now_v7().simple())
+}
+
+async fn appel(e: &Arc<Etat>, methode: &str, chemin: &str, corps: Option<Value>, entetes: &[(&str, String)]) -> (StatusCode, Value) {
+    let mut r = Request::builder().method(methode).uri(chemin);
+    for (k, v) in entetes {
+        r = r.header(*k, v);
+    }
+    let r = match corps {
+        Some(c) => r.header("content-type", "application/json").body(Body::from(c.to_string())),
+        None => r.body(Body::empty()),
+    }
+    .unwrap();
+    let rep = routeur(e.clone()).oneshot(r).await.unwrap();
+    let statut = rep.status();
+    let octets = axum::body::to_bytes(rep.into_body(), 16 << 20).await.unwrap();
+    (statut, serde_json::from_slice(&octets).unwrap_or(Value::Null))
+}
+
+async fn activer(e: &Arc<Etat>, a: &Appareil, cle: &str, email: &str) -> (StatusCode, Value) {
+    let p = "/api/v1/licences/activer";
+    appel(e, "POST", p, Some(a.activation(cle, email)), &[("dpop", a.dpop("POST", p))]).await
+}
+
+/// En-têtes d'un appel d'appareil (jeton lié + preuve).
+fn d(a: &Appareil, jeton: &str, methode: &str, chemin: &str) -> Vec<(&'static str, String)> {
+    let sans_requete = chemin.split('?').next().unwrap();
+    vec![("authorization", format!("DPoP {jeton}")), ("dpop", a.dpop(methode, sans_requete))]
+}
+
+// ------------------------------------------------------------------ 8.6
+
+#[tokio::test]
+async fn une_seconde_activation_est_refusee() {
+    let e = etat().await;
+    let cle = licence(&e, "ok").await;
+    let (s, r) = activer(&e, &Appareil::nouveau(), &cle, &email()).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    assert!(r["jetons"]["jeton_acces"].is_string());
+    let (s, r) = activer(&e, &Appareil::nouveau(), &cle, &email()).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(r["code"], "licence_indisponible");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cinquante_activations_simultanees_une_seule_reussit() {
+    let e = etat().await;
+    let cle = licence(&e, "ok").await;
+    let marque = Uuid::now_v7().simple().to_string();
+    let mut taches = Vec::new();
+    for i in 0..50 {
+        let (e, cle, courriel) = (e.clone(), cle.clone(), format!("c{i}-{marque}@exemple.test"));
+        taches.push(tokio::spawn(async move { activer(&e, &Appareil::nouveau(), &cle, &courriel).await.0 }));
+    }
+    let mut statuts = Vec::new();
+    for t in taches {
+        statuts.push(t.await.unwrap());
+    }
+    assert_eq!(statuts.iter().filter(|s| **s == StatusCode::CREATED).count(), 1, "{statuts:?}");
+    assert_eq!(statuts.iter().filter(|s| **s == StatusCode::CONFLICT).count(), 49, "{statuts:?}");
+    // Jamais deux organisations : une seule personne et une seule organisation pour ce lot.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM plateforme.personne WHERE email LIKE $1")
+        .bind(format!("%-{marque}@exemple.test"))
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM plateforme.organisation WHERE nom LIKE $1")
+        .bind(format!("%-{marque}@exemple.test"))
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn meme_reponse_pour_cle_inexistante_utilisee_expiree_revoquee() {
+    let e = etat().await;
+    let utilisee = licence(&e, "ok").await;
+    assert_eq!(activer(&e, &Appareil::nouveau(), &utilisee, &email()).await.0, StatusCode::CREATED);
+    let inexistante = cle::formater(&crypto::aleatoire::<25>().map(|o| o % 32));
+    let mut reponses = Vec::new();
+    for c in [inexistante, utilisee, licence(&e, "expiree").await, licence(&e, "revoquee").await, "pas-une-cle".into()] {
+        let (s, mut r) = activer(&e, &Appareil::nouveau(), &c, &email()).await;
+        r.as_object_mut().unwrap().remove("request_id");
+        reponses.push((s, r));
+    }
+    for r in &reponses[1..] {
+        assert_eq!(r, &reponses[0]);
+    }
+    assert_eq!(reponses[0].0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn reactivation_du_meme_appareil_idempotente_sans_consommation() {
+    let e = etat().await;
+    let cle = licence(&e, "ok").await;
+    let a = Appareil::nouveau();
+    let (s, r1) = activer(&e, &a, &cle, &email()).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, r2) = activer(&e, &a, &cle, &email()).await;
+    assert_eq!(s, StatusCode::OK, "{r2}");
+    assert_eq!(r2["reactivation"], true);
+    assert_eq!(r2["organisation_id"], r1["organisation_id"]);
+    assert_eq!(r2["appareil_id"], r1["appareil_id"]);
+    assert!(r2.get("jetons").is_none(), "la réactivation n'ouvre pas de session");
+    // Base locale supprimée ET clé d'appareil perdue = autre appareil : refusé.
+    let autre = Appareil { paire: Ed25519KeyPair::from_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(), empreinte: a.empreinte };
+    assert_eq!(activer(&e, &autre, &cle, &email()).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn l_activation_exige_la_preuve_de_la_cle_annoncee() {
+    let e = etat().await;
+    let cle = licence(&e, "ok").await;
+    let (a, b) = (Appareil::nouveau(), Appareil::nouveau());
+    let p = "/api/v1/licences/activer";
+    // preuve absente
+    let (s, r) = appel(&e, "POST", p, Some(a.activation(&cle, &email())), &[]).await;
+    assert_eq!((s, r["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("preuve_appareil_invalide")));
+    // preuve signée par une autre clé que celle annoncée
+    let (s, _) = appel(&e, "POST", p, Some(a.activation(&cle, &email())), &[("dpop", b.dpop("POST", p))]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // preuve rejouée
+    let preuve = a.dpop("POST", p);
+    assert_eq!(appel(&e, "POST", p, Some(a.activation(&cle, &email())), &[("dpop", preuve.clone())]).await.0, StatusCode::CREATED);
+    assert_eq!(appel(&e, "POST", p, Some(a.activation(&cle, &email())), &[("dpop", preuve)]).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn le_jeton_de_licence_est_signe_et_lie_a_l_appareil() {
+    let e = etat().await;
+    let cle = licence(&e, "ok").await;
+    let a = Appareil::nouveau();
+    let (_, r) = activer(&e, &a, &cle, &email()).await;
+    let j: stardust_contrat::licence::ReclamationsLicence =
+        crypto::verifier(r["jeton_licence"].as_str().unwrap(), &e.cfg.cle_licences, "licence+jwt").expect("signature valide");
+    assert_eq!(j.jkt, crypto::jkt(a.paire.public_key().as_ref()));
+    assert_eq!(j.modules, vec!["noyau", "module_a"]);
+    assert_eq!(j.organisation_id, r["organisation_id"].as_str().unwrap());
+    // la clé des jetons d'accès ne le valide pas
+    assert!(crypto::verifier::<Value>(r["jeton_licence"].as_str().unwrap(), &e.cfg.cle_jetons, "licence+jwt").is_none());
+}
+
+#[tokio::test]
+async fn aucune_cle_en_clair_dans_la_base_ni_l_audit() {
+    let e = etat().await;
+    let cle_formatee = licence(&e, "ok").await;
+    let canon = cle::normaliser(&cle_formatee).unwrap();
+    activer(&e, &Appareil::nouveau(), &cle_formatee, &email()).await;
+    activer(&e, &Appareil::nouveau(), &cle_formatee, &email()).await; // refus audité
+    for motif in [&canon[..22], &cle_formatee[..17]] {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM plateforme.audit WHERE detail::text LIKE '%' || $1 || '%')
+                  + (SELECT count(*) FROM plateforme.licence WHERE cle_suffixe LIKE '%' || $1 || '%'
+                                                             OR encode(cle_empreinte, 'escape') LIKE '%' || $1 || '%')",
+        )
+        .bind(motif)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "fragment de clé retrouvé en clair");
+    }
+}
+
+// ------------------------------------------------------------------ 5.2 / 5.3
+
+#[tokio::test]
+async fn un_jeton_presente_par_un_autre_appareil_est_refuse() {
+    let e = etat().await;
+    let a = Appareil::nouveau();
+    let (_, r) = activer(&e, &a, &licence(&e, "ok").await, &email()).await;
+    let jeton = r["jetons"]["jeton_acces"].as_str().unwrap().to_string();
+    let p = "/api/v1/sync/etat";
+    assert_eq!(appel(&e, "GET", p, None, &d(&a, &jeton, "GET", p)).await.0, StatusCode::OK);
+    let voleur = Appareil::nouveau();
+    let (s, r) = appel(&e, "GET", p, None, &d(&voleur, &jeton, "GET", p)).await;
+    assert_eq!((s, r["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("preuve_appareil_invalide")));
+    // sans preuve du tout
+    assert_eq!(appel(&e, "GET", p, None, &[("authorization", format!("DPoP {jeton}"))]).await.0, StatusCode::UNAUTHORIZED);
+    // jeton modifié
+    let falsifie = format!("{}x", &jeton[..jeton.len() - 1]);
+    assert_eq!(appel(&e, "GET", p, None, &d(&a, &falsifie, "GET", p)).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn la_reutilisation_d_un_jeton_de_rafraichissement_revoque_la_session() {
+    let e = etat().await;
+    let a = Appareil::nouveau();
+    let (_, r) = activer(&e, &a, &licence(&e, "ok").await, &email()).await;
+    let r1 = r["jetons"]["jeton_rafraichissement"].as_str().unwrap().to_string();
+    let p = "/api/v1/auth/rafraichir";
+    let (s, r2) = appel(&e, "POST", p, Some(json!({ "jeton_rafraichissement": r1 })), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    // le nouveau jeton d'accès reste lié au même appareil
+    let acces = r2["jeton_acces"].as_str().unwrap();
+    let pe = "/api/v1/sync/etat";
+    assert_eq!(appel(&e, "GET", pe, None, &d(&a, acces, "GET", pe)).await.0, StatusCode::OK);
+    // rejouer r1 : refusé ET toute la session tombe (r2 compris)
+    assert_eq!(appel(&e, "POST", p, Some(json!({ "jeton_rafraichissement": r1 })), &[]).await.0, StatusCode::UNAUTHORIZED);
+    let r2b = r2["jeton_rafraichissement"].as_str().unwrap();
+    assert_eq!(appel(&e, "POST", p, Some(json!({ "jeton_rafraichissement": r2b })), &[]).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(appel(&e, "GET", pe, None, &d(&a, acces, "GET", pe)).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn connexion_verrouillage_progressif_et_message_unique() {
+    let e = etat().await;
+    let courriel = email();
+    activer(&e, &Appareil::nouveau(), &licence(&e, "ok").await, &courriel).await;
+    let p = "/api/v1/auth/connexion";
+    let (s_inconnu, r_inconnu) = appel(&e, "POST", p, Some(json!({ "email": email(), "mot_de_passe": "x" })), &[]).await;
+    let (s_faux, r_faux) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "x" })), &[]).await;
+    assert_eq!((s_inconnu, &r_inconnu["detail"]), (s_faux, &r_faux["detail"]), "pas d'énumération des comptes");
+    // le bon mot de passe fonctionne avant le seuil
+    let (s, _) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    for _ in 0..5 {
+        appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "x" })), &[]).await;
+    }
+    let (s, r) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await;
+    assert_eq!((s, r["code"].as_str()), (StatusCode::LOCKED, Some("compte_verrouille")));
+}
+
+#[tokio::test]
+async fn un_champ_inconnu_est_refuse() {
+    let e = etat().await;
+    let corps = json!({ "email": "a@b.c", "mot_de_passe": "x", "organisation_id": "pirate" });
+    let (s, r) = appel(&e, "POST", "/api/v1/auth/connexion", Some(corps), &[]).await;
+    assert_eq!((s, r["code"].as_str()), (StatusCode::BAD_REQUEST, Some("requete_invalide")));
+}
+
+#[tokio::test]
+async fn les_routes_d_administration_sont_invisibles_aux_organisations() {
+    let e = etat().await;
+    let (_, r) = activer(&e, &Appareil::nouveau(), &licence(&e, "ok").await, &email()).await;
+    let jeton = r["jetons"]["jeton_acces"].as_str().unwrap();
+    let corps = json!({ "offre": "x", "modules": ["noyau"], "appareils_max": 1, "duree_jours": 1 });
+    let (s, _) = appel(&e, "POST", "/api/v1/admin/licences", Some(corps), &[("authorization", format!("Bearer {jeton}"))]).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+// ------------------------------------------------------------------ 9
+
+fn op(entite: &str, id: Uuid, connue: i64, donnees: Value) -> Value {
+    json!({ "op_id": Uuid::now_v7().to_string(), "entite": entite, "entite_id": id.to_string(), "operation": "upsert",
+            "row_version": 1, "version_serveur_connue": connue, "donnees": donnees, "cree_le": "2026-12-11T00:00:00Z" })
+}
+
+async fn pousser(e: &Arc<Etat>, jeton: &str, app: &Appareil, ops: Vec<Value>) -> (StatusCode, Value) {
+    let pp = "/api/v1/sync/pousser";
+    appel(e, "POST", pp, Some(json!({ "protocole": 1, "operations": ops })), &d(app, jeton, "POST", pp)).await
+}
+
+#[tokio::test]
+async fn synchronisation_idempotente_ordonnee_et_cloisonnee() {
+    let e = etat().await;
+    let (a, b) = (Appareil::nouveau(), Appareil::nouveau());
+    let (_, ra) = activer(&e, &a, &licence(&e, "ok").await, &email()).await;
+    let (_, rb) = activer(&e, &b, &licence(&e, "ok").await, &email()).await;
+    let ja = ra["jetons"]["jeton_acces"].as_str().unwrap().to_string();
+    let jb = rb["jetons"]["jeton_acces"].as_str().unwrap().to_string();
+    let org_a = ra["organisation_id"].as_str().unwrap();
+
+    let id = Uuid::now_v7();
+    let o1 = op("essai.saisie", id, 0, json!({ "valeur": 12, "id_etablissement": org_a }));
+    let (s, r) = pousser(&e, &ja, &a, vec![o1.clone()]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["resultats"][0]["statut"], "applique");
+    let v1 = r["resultats"][0]["version_serveur"].as_i64().unwrap();
+    // renvoi après coupure : absorbé par l'idempotence
+    let (_, r) = pousser(&e, &ja, &a, vec![o1]).await;
+    assert_eq!(r["resultats"][0]["statut"], "deja_applique");
+    // version connue périmée : conflit remonté, jamais résolu en silence
+    let (_, r) = pousser(&e, &ja, &a, vec![op("essai.saisie", id, 0, json!({ "valeur": 13 }))]).await;
+    assert_eq!(r["resultats"][0]["statut"], "conflit");
+    assert_eq!(r["resultats"][0]["donnees_serveur"]["valeur"], 12);
+    assert_eq!(r["resultats"][0]["regle"], "local_gagne");
+    // version connue à jour : appliquée
+    let (_, r) = pousser(&e, &ja, &a, vec![op("essai.saisie", id, v1, json!({ "valeur": 14 }))]).await;
+    assert_eq!(r["resultats"][0]["statut"], "applique");
+    // entité non déclarée, donnée d'une autre organisation
+    let (_, r) = pousser(&e, &ja, &a, vec![
+        op("essai.inconnue", Uuid::now_v7(), 0, json!({})),
+        op("essai.saisie", Uuid::now_v7(), 0, json!({ "id_etablissement": rb["organisation_id"] })),
+    ]).await;
+    assert_eq!(r["resultats"][0]["code"], "entite_inconnue");
+    assert_eq!(r["resultats"][1]["code"], "organisation_incoherente");
+
+    // tirage : A voit sa donnée à jour ; B ne voit rien de A
+    let pt = "/api/v1/sync/tirer?depuis=0";
+    let (_, r) = appel(&e, "GET", pt, None, &d(&a, &ja, "GET", pt)).await;
+    assert_eq!(r["elements"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["elements"][0]["donnees"]["valeur"], 14);
+    let (_, r) = appel(&e, "GET", pt, None, &d(&b, &jb, "GET", pt)).await;
+    assert_eq!(r["elements"].as_array().unwrap().len(), 0, "fuite entre organisations");
+    // le jeton de A présenté depuis l'appareil de B : refusé
+    assert_eq!(pousser(&e, &ja, &b, vec![]).await.0, StatusCode::UNAUTHORIZED);
+}

@@ -1,0 +1,152 @@
+//! Serveur Stardust v1 (Axum) — spécification `docs/STARDUST_SERVER_SPEC.md`.
+//!
+//! Le serveur se connecte en `stardust_app` : non propriétaire, sans
+//! `BYPASSRLS`, sans `DELETE`. Les tables `sync.*` sont cloisonnées par RLS ;
+//! l'organisation vient TOUJOURS du jeton, jamais du corps de la requête.
+
+pub mod auth;
+pub mod crypto;
+pub mod erreur;
+pub mod licence;
+pub mod principal;
+pub mod sync;
+
+use axum::extract::{DefaultBodyLimit, FromRequest, Request};
+use axum::routing::{get, post};
+use axum::{async_trait, Json, Router};
+use crypto::Signataire;
+use erreur::ErreurApi;
+use serde::de::DeserializeOwned;
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// Émetteur des jetons d'accès.
+pub const EMETTEUR: &str = "stardust";
+
+/// Configuration du serveur. Aucun secret n'a de valeur par défaut.
+pub struct Config {
+    /// URL publique (schéma + hôte), pour vérifier `htu` des preuves DPoP.
+    pub url_publique: String,
+    pub cle_jetons: Signataire,
+    pub cle_licences: Signataire,
+    pub cle_hmac_licences: Vec<u8>,
+    pub registre: sync::Registre,
+}
+
+pub struct Etat {
+    pub pool: PgPool,
+    pub cfg: Config,
+    /// Identifiants de preuves DPoP déjà vus (anti-rejeu), avec leur `iat`.
+    jti_vus: Mutex<HashMap<String, i64>>,
+}
+
+impl Etat {
+    pub fn new(pool: PgPool, cfg: Config) -> Arc<Self> {
+        Arc::new(Self { pool, cfg, jti_vus: Mutex::new(HashMap::new()) })
+    }
+
+    /// Faux si la preuve a déjà été présentée (rejeu).
+    pub(crate) fn consommer_jti(&self, cle: String, iat: i64, maintenant: i64) -> bool {
+        let mut vus = self.jti_vus.lock().unwrap_or_else(|e| e.into_inner());
+        vus.retain(|_, &mut t| t >= maintenant - 2 * crypto::FENETRE_DPOP);
+        vus.insert(cle, iat).is_none()
+    }
+
+    /// Lit la configuration dans l'environnement ; refuse de démarrer s'il manque un secret.
+    pub fn config_depuis_env() -> Result<Config, String> {
+        fn secret(nom: &str) -> Result<Vec<u8>, String> {
+            let v = std::env::var(nom).map_err(|_| format!("variable {nom} absente"))?;
+            crypto::de_b64(v.trim()).ok_or_else(|| format!("variable {nom} : base64url attendu"))
+        }
+        let cle_hmac_licences = secret("STARDUST_CLE_HMAC_LICENCES")?;
+        if cle_hmac_licences.len() < 32 {
+            return Err("STARDUST_CLE_HMAC_LICENCES : 32 octets au moins".into());
+        }
+        let registre = match std::env::var("STARDUST_REGISTRE_ENTITES") {
+            Ok(chemin) => sync::Registre::depuis_json(
+                &std::fs::read_to_string(&chemin).map_err(|e| format!("registre {chemin} : {e}"))?,
+            )?,
+            Err(_) => sync::Registre::default(),
+        };
+        Ok(Config {
+            url_publique: std::env::var("STARDUST_URL_PUBLIQUE").map_err(|_| "variable STARDUST_URL_PUBLIQUE absente")?,
+            cle_jetons: Signataire::depuis_pkcs8(&secret("STARDUST_CLE_JETONS")?)?,
+            cle_licences: Signataire::depuis_pkcs8(&secret("STARDUST_CLE_LICENCES")?)?,
+            cle_hmac_licences,
+            registre,
+        })
+    }
+}
+
+/// Corps JSON : un corps mal formé ou portant un champ inconnu rend `400 requete_invalide`.
+pub struct Corps<T>(pub T);
+
+#[async_trait]
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Corps<T> {
+    type Rejection = ErreurApi;
+    async fn from_request(req: Request, etat: &S) -> Result<Self, ErreurApi> {
+        match Json::<T>::from_request(req, etat).await {
+            Ok(Json(v)) => Ok(Corps(v)),
+            Err(r) => Err(ErreurApi::invalide(r.body_text())),
+        }
+    }
+}
+
+/// Table des routes et de leur accès (spécification 5.5). `routeur` n'expose
+/// que ces routes ; le test `toute_route_est_declaree` vérifie la concordance.
+pub const ROUTES: &[(&str, &str, &str)] = &[
+    ("GET", "/sante", "publique"),
+    ("GET", "/.well-known/jwks.json", "publique"),
+    ("POST", "/api/v1/auth/connexion", "avant_session"),
+    ("POST", "/api/v1/auth/rafraichir", "avant_session"),
+    ("POST", "/api/v1/auth/deconnexion", "utilisateur"),
+    ("GET", "/api/v1/auth/moi", "utilisateur"),
+    ("POST", "/api/v1/licences/activer", "avant_session"),
+    ("POST", "/api/v1/licences/jeton", "appareil"),
+    ("POST", "/api/v1/admin/licences", "plateforme"),
+    ("GET", "/api/v1/sync/etat", "appareil"),
+    ("POST", "/api/v1/sync/pousser", "appareil"),
+    ("GET", "/api/v1/sync/tirer", "appareil"),
+];
+
+pub fn routeur(etat: Arc<Etat>) -> Router {
+    let api = Router::new()
+        .route("/auth/connexion", post(auth::connexion))
+        .route("/auth/rafraichir", post(auth::rafraichir))
+        .route("/auth/deconnexion", post(auth::deconnexion))
+        .route("/auth/moi", get(auth::moi))
+        .route("/licences/activer", post(licence::activer))
+        .route("/licences/jeton", post(licence::renouveler))
+        .route("/admin/licences", post(licence::creer))
+        .route("/sync/etat", get(sync::etat))
+        .route("/sync/pousser", post(sync::pousser).layer(DefaultBodyLimit::max(8 << 20)))
+        .route("/sync/tirer", get(sync::tirer))
+        .layer(DefaultBodyLimit::max(1 << 20));
+    // Aucune couche CORS : aucune origine navigateur n'est admise (échec fermé, 5.6).
+    Router::new()
+        .route("/sante", get(|| async { "ok" }))
+        .route("/.well-known/jwks.json", get(auth::jwks))
+        .nest(stardust_contrat::PREFIXE_V1, api)
+        .with_state(etat)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn toute_route_est_declaree() {
+        let source = include_str!("mod.rs");
+        let debut = source.find("pub fn routeur").unwrap();
+        let corps = &source[debut..source[debut..].find("\n}\n").unwrap() + debut];
+        let mut exposees = 0;
+        for ligne in corps.lines().filter(|l| l.contains(".route(\"")) {
+            exposees += 1;
+            let chemin = ligne.split('"').nth(1).unwrap();
+            assert!(
+                super::ROUTES.iter().any(|(_, c, _)| c.ends_with(chemin)),
+                "route {chemin} exposée sans déclaration d'accès"
+            );
+        }
+        assert_eq!(exposees, super::ROUTES.len(), "ROUTES et routeur divergent");
+    }
+}

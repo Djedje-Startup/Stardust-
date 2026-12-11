@@ -12,8 +12,18 @@ path = "src/lib.rs"
 name = "stardust_server"
 path = "src/bin/stardust_server.rs"
 
+# Serveur v1 (Axum, contrat stardust-contrat) — B2.
+[[bin]]
+name = "stardust_v1"
+path = "src/bin/stardust_v1.rs"
+
 [dependencies]
 stardust-core = { path = "../stardust-core" }
+stardust-contrat = { path = "../stardust-contrat" }
+# --- v1 (B2) ---
+tower-http = { version = "0.6", features = ["cors", "limit"] }
+tower = { version = "0.5", features = ["util"] }
+argon2 = { version = "0.5", features = ["std"] }
 # ================================================================
 # TAURI & UI
 # ================================================================
@@ -52,7 +62,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # ================================================================
 # UUID
 # ================================================================
-uuid = { version = "1.0", features = ["v4", "serde"] }
+uuid = { version = "1.0", features = ["v4", "v7", "serde"] }
 
 # ================================================================
 # ASYNC
@@ -101,7 +111,7 @@ validator = { version = "0.16", features = ["derive"] }
 # ================================================================
 dotenv = "0.15"
 dirs = "5.0"
-axum = "0.7"
+axum = { version = "0.7", features = ["macros"] }
 
 actix-web = "4.4"
 actix-rt = "2.9"

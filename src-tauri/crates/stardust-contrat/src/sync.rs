@@ -74,6 +74,13 @@ pub struct ReponseTirer {
     pub encore: bool,
 }
 
+/// `GET /sync/etat`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EtatSync {
+    pub version_serveur: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
