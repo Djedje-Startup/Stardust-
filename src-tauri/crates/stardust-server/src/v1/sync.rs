@@ -90,8 +90,9 @@ pub struct Registre(HashMap<String, EntiteDeclaree>);
 
 impl Registre {
     pub fn depuis_json(texte: &str) -> Result<Self, String> {
+        // Champs d'information de premier niveau tolérés (genere_par, locales,
+        // arcs retirés) ; chaque entité, elle, refuse tout champ inconnu.
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Fichier {
             entites: Vec<EntiteDeclaree>,
         }
@@ -481,5 +482,20 @@ mod tests {
         assert!(Registre::default().declarer(b.clone()).valider().is_err(), "parent non déclaré");
         let a_cyclique = a.parent("id_b", "b");
         assert!(Registre::default().declarer(a_cyclique).declarer(b).valider().is_err(), "cycle");
+    }
+}
+
+#[cfg(test)]
+mod tests_registre_djedje {
+    /// Le registre réellement généré par DjeDje se charge (contrat entre dépôts).
+    #[test]
+    fn le_registre_de_djedje_se_charge() {
+        let chemin = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../../Djedje-Logiciel/Djedje-Logiciel/src-tauri/sync/registre_entites.json");
+        let Ok(texte) = std::fs::read_to_string(chemin) else {
+            eprintln!("registre DjeDje absent ({chemin}) : test ignoré");
+            return;
+        };
+        let r = super::Registre::depuis_json(&texte).expect("registre DjeDje valide");
+        assert!(r.entites().count() > 300);
     }
 }
