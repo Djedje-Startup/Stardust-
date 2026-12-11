@@ -1,5 +1,8 @@
-target
-gen
+# Jamais dans une image, même dans l'étape de construction.
 .env
+**/.env
 *.sqlite
-*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+target/
+gen/

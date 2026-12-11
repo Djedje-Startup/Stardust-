@@ -34,6 +34,8 @@ dependencies = [
  "sha2",
  "sha3",
  "sqlx",
+ "stardust-core",
+ "stardust-server",
  "tauri",
  "tauri-build",
  "tauri-plugin-log",
@@ -5771,6 +5773,83 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stardust-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base32",
+ "base64 0.21.7",
+ "chacha20 0.9.1",
+ "chrono",
+ "dirs 5.0.1",
+ "dotenv",
+ "env_logger",
+ "hmac",
+ "image 0.25.10",
+ "log",
+ "pbkdf2",
+ "rand 0.8.5",
+ "reqwest 0.12.28",
+ "rgb",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha2",
+ "sha3",
+ "sqlx",
+ "thiserror 1.0.69",
+ "tokio",
+ "totp-rs",
+ "uuid",
+ "validator",
+ "webp",
+]
+
+[[package]]
+name = "stardust-server"
+version = "0.1.0"
+dependencies = [
+ "actix-cors",
+ "actix-rt",
+ "actix-web",
+ "aes-gcm",
+ "anyhow",
+ "axum",
+ "base32",
+ "base64 0.21.7",
+ "chacha20 0.9.1",
+ "chrono",
+ "dirs 5.0.1",
+ "dotenv",
+ "env_logger",
+ "hmac",
+ "image 0.25.10",
+ "log",
+ "pbkdf2",
+ "rand 0.8.5",
+ "reqwest 0.12.28",
+ "rgb",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha2",
+ "sha3",
+ "sqlx",
+ "stardust-core",
+ "thiserror 1.0.69",
+ "tokio",
+ "totp-rs",
+ "uuid",
+ "validator",
+ "webp",
+]
 
 [[package]]
 name = "string_cache"

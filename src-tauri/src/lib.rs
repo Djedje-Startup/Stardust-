@@ -3,14 +3,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod commands;
-pub mod crypto;
-pub mod database;
-pub mod models;
-pub mod services;
-pub mod utils;
-pub mod payment;
-pub mod sync;
-pub mod api;
+// B1 : la logique vit dans stardust-core, la couche HTTP dans stardust-server.
+// Ré-exportées pour que les chemins `crate::…` des commandes restent inchangés.
+pub use stardust_core::{crypto, database, models, payment, services, sync, utils};
+pub use stardust_server::api;
+mod connexion_locale;
 
 use tauri::Manager;
 use log::{info, error};
@@ -154,7 +151,7 @@ pub fn run() {
                     };
 
                     // 3. Initialiser SQLite (cache local)
-                    match database::connection::init_sqlite_pool(&app_handle).await {
+                    match connexion_locale::init_sqlite_pool(&app_handle).await {
                         Ok(pool) => {
                             info!("✅ Local database connected");
                             

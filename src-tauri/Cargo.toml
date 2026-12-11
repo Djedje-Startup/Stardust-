@@ -17,7 +17,15 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[workspace]
+members = [".", "crates/stardust-core", "crates/stardust-server"]
+
 [dependencies]
+# B1 : logique et serveur découpés en crates (sans changement de comportement).
+# La dépendance de l'application au serveur disparaît en B2 (l'app ne démarre
+# plus d'API dans son processus — spécification 3.1).
+stardust-core = { path = "crates/stardust-core" }
+stardust-server = { path = "crates/stardust-server" }
 # ================================================================
 # TAURI & UI
 # ================================================================

@@ -14,7 +14,7 @@ use crate::utils::error::AppError;
 use log::{info, error, warn};
 
 // ✅ Importer verify_totp depuis api::licence
-use crate::api::licence::verify_totp;
+use crate::utils::totp::verify_totp;
 
 pub struct LicenceService {
     pool: SqlitePool,

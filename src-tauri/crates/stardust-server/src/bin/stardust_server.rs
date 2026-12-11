@@ -16,7 +16,7 @@
 //                       managées injectent cette variable automatiquement)
 //   MTN_*            - configuration MTN Mobile Money (optionnelle)
 
-use Stardust::{api, crypto::CryptoKeyManager, database, payment, services};
+use stardust_server::{api, crypto::CryptoKeyManager, database, payment, services};
 
 use actix_web::web;
 use dotenv::dotenv;
@@ -83,9 +83,9 @@ async fn main() -> std::io::Result<()> {
         .await
         .expect("❌ Impossible d'initialiser SQLite");
 
-    // Chemin résolu relativement à CARGO_MANIFEST_DIR (src-tauri/), pas au
-    // fichier source — donc identique au chemin utilisé dans lib.rs.
-    if let Err(e) = sqlx::migrate!("./migrations/sqlite").run(&sqlite_pool).await {
+    // Chemin résolu relativement au manifeste du crate (crates/stardust-server/) :
+    // ../../migrations = src-tauri/migrations, le même dossier que lib.rs.
+    if let Err(e) = sqlx::migrate!("../../migrations/sqlite").run(&sqlite_pool).await {
         error!("❌ SQLite migrations failed: {}", e);
     } else {
         info!("✅ SQLite migrations executed");
@@ -97,7 +97,7 @@ async fn main() -> std::io::Result<()> {
         .expect("❌ Impossible de se connecter à PostgreSQL (DATABASE_URL_PG)");
     info!("✅ PostgreSQL (Stardust) connected");
 
-    if let Err(e) = sqlx::migrate!("./migrations/postgres").run(&pg_pool).await {
+    if let Err(e) = sqlx::migrate!("../../migrations/postgres").run(&pg_pool).await {
         error!("❌ PostgreSQL migrations failed: {}", e);
     } else {
         info!("✅ PostgreSQL migrations executed");
