@@ -278,6 +278,26 @@ pub fn dechiffrer(cle: &[u8], donnees: &[u8]) -> Option<Vec<u8>> {
     c.decrypt(aes_gcm::Nonce::from_slice(&donnees[..12]), &donnees[12..]).ok()
 }
 
+/// AES-256-GCM avec données additionnelles authentifiées (`aad`) : le chiffré
+/// ne se déchiffre qu'avec le même contexte. Sortie = nonce (12 octets) ‖ chiffré.
+pub fn chiffrer_aad(cle: &[u8], clair: &[u8], aad: &[u8]) -> Vec<u8> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let c = aes_gcm::Aes256Gcm::new_from_slice(cle).expect("clé de 32 octets");
+    let nonce = aleatoire::<12>();
+    let mut sortie = nonce.to_vec();
+    sortie.extend(c.encrypt(aes_gcm::Nonce::from_slice(&nonce), Payload { msg: clair, aad }).expect("chiffrement"));
+    sortie
+}
+
+pub fn dechiffrer_aad(cle: &[u8], donnees: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    if donnees.len() < 12 {
+        return None;
+    }
+    let c = aes_gcm::Aes256Gcm::new_from_slice(cle).ok()?;
+    c.decrypt(aes_gcm::Nonce::from_slice(&donnees[..12]), Payload { msg: &donnees[12..], aad }).ok()
+}
+
 #[cfg(test)]
 mod tests_totp {
     use super::*;

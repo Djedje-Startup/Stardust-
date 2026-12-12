@@ -32,6 +32,7 @@ async fn etat_avec(limites: Limites) -> Arc<Etat> {
         cle_licences: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
         cle_hmac_licences: crypto::aleatoire::<32>().to_vec(),
         cle_chiffrement: crypto::aleatoire::<32>().to_vec(),
+        cle_kek: crypto::aleatoire::<32>().to_vec(),
         limites,
         expediteur: Arc::new(ExpediteurMemoire::default()),
         registre: registre(),
@@ -468,6 +469,70 @@ async fn synchronisation_idempotente_ordonnee_et_cloisonnee() {
     assert_eq!(pousser(&e, &ja, &b, vec![]).await.0, StatusCode::UNAUTHORIZED);
 }
 
+/// D-18 : une valeur sensible n'est jamais gardée en clair par le serveur ;
+/// le poste la retrouve intacte (descente, amorçage, conflit) ; chaque
+/// organisation a sa propre clé de données, chiffrée par la KEK.
+#[tokio::test]
+async fn les_valeurs_sensibles_sont_scellees_au_repos_et_rendues_au_poste() {
+    use base64::Engine as _;
+    let b64 = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
+    let e = etat().await;
+    let (a, b) = (Appareil::nouveau(), Appareil::nouveau());
+    let (_, ra) = activer(&e, &a, &licence(&e, "ok").await, &email()).await;
+    let (_, rb) = activer(&e, &b, &licence(&e, "ok").await, &email()).await;
+    let (ja, jb) = (ra["jetons"]["jeton_acces"].as_str().unwrap().to_string(), rb["jetons"]["jeton_acces"].as_str().unwrap().to_string());
+    let (org_a, org_b) = (ra["organisation_id"].as_str().unwrap().to_string(), rb["organisation_id"].as_str().unwrap().to_string());
+
+    let clair = "ada.lovelace@exemple.org";
+    let id = Uuid::now_v7();
+    let donnees = json!({ "nom": "Ada", "courriel": { "$sensible": b64(clair) }, "photo": { "$octets": "AAEC" } });
+    let (_, r) = pousser(&e, &ja, &a, vec![op("essai.saisie", id, 0, donnees.clone())]).await;
+    assert_eq!(r["resultats"][0]["statut"], "applique", "{r}");
+    let v1 = r["resultats"][0]["version_serveur"].as_i64().unwrap();
+    pousser(&e, &jb, &b, vec![op("essai.saisie", Uuid::now_v7(), 0, json!({ "x": { "$sensible": b64("autre") } }))]).await;
+
+    // Au repos : ni le clair ni son base64 ; une clé de données par organisation.
+    let brut = |org: String, requete: &'static str| {
+        let pool = e.pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT set_config('djecore.organisation_id', $1, true)").bind(&org).execute(&mut *tx).await.unwrap();
+            let v: Vec<u8> = sqlx::query_scalar(requete).fetch_one(&mut *tx).await.unwrap();
+            v
+        }
+    };
+    let au_repos = String::from_utf8(brut(org_a.clone(), "SELECT convert_to(donnees::text, 'UTF8') FROM sync.donnees LIMIT 1").await).unwrap();
+    assert!(au_repos.contains("$scelle") && !au_repos.contains("$sensible"), "{au_repos}");
+    assert!(!au_repos.contains(clair) && !au_repos.contains(&b64(clair)), "valeur sensible en clair au repos");
+    assert!(au_repos.contains("AAEC"), "les octets ordinaires restent tels quels");
+    let (dek_a, dek_b) = (brut(org_a.clone(), "SELECT dek_chiffree FROM sync.cle_organisation").await, brut(org_b, "SELECT dek_chiffree FROM sync.cle_organisation").await);
+    assert_eq!(dek_a.len(), 60);
+    assert_ne!(dek_a, dek_b);
+    assert!(!dek_a.windows(32).any(|w| w == e.cfg.cle_kek.as_slice()), "la KEK n'est jamais en base");
+
+    // Descente et amorçage : la valeur revient intacte, `$scelle` ne sort jamais.
+    let pt = "/api/v1/sync/tirer?depuis=0";
+    let (_, r) = appel(&e, "GET", pt, None, &d(&a, &ja, "GET", pt)).await;
+    assert_eq!(r["elements"][0]["donnees"], donnees, "{r}");
+    let pa = "/api/v1/sync/amorcage?entite=essai.saisie";
+    let (_, r) = appel(&e, "GET", pa, None, &d(&a, &ja, "GET", pa)).await;
+    assert_eq!(r["elements"][0]["donnees"], donnees, "{r}");
+    assert!(!r.to_string().contains("$scelle"));
+
+    // Conflit : les données du serveur reviennent ouvertes.
+    let (_, r) = pousser(&e, &ja, &a, vec![op("essai.saisie", id, 0, json!({ "nom": "Autre" }))]).await;
+    assert_eq!(r["resultats"][0]["statut"], "conflit");
+    assert_eq!(r["resultats"][0]["donnees_serveur"], donnees);
+    // Suppression : le dernier état, scellé, est conservé et toujours lisible.
+    let mut sup = op("essai.saisie", id, v1, json!({}));
+    sup["operation"] = json!("suppression");
+    let (_, r) = pousser(&e, &ja, &a, vec![sup]).await;
+    assert_eq!(r["resultats"][0]["statut"], "applique", "{r}");
+    let (_, r) = appel(&e, "GET", pt, None, &d(&a, &ja, "GET", pt)).await;
+    assert_eq!(r["elements"][0]["donnees"], donnees);
+    assert_eq!(r["elements"][0]["supprime"], true);
+}
+
 // ------------------------------------------------------------------ 5.1 / 5.6
 
 async fn admin_plateforme(e: &Etat) -> (String, Vec<u8>) {
@@ -698,6 +763,7 @@ async fn recuperation_de_compte_complete_et_sure() {
         cle_licences: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
         cle_hmac_licences: crypto::aleatoire::<32>().to_vec(),
         cle_chiffrement: crypto::aleatoire::<32>().to_vec(),
+        cle_kek: crypto::aleatoire::<32>().to_vec(),
         limites: Limites::default(),
         expediteur: expediteur.clone(),
         registre: Registre::default(),
@@ -745,6 +811,7 @@ async fn un_compte_plateforme_ne_peut_pas_etre_recupere() {
         cle_licences: Signataire::depuis_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(),
         cle_hmac_licences: crypto::aleatoire::<32>().to_vec(),
         cle_chiffrement: base.cfg.cle_chiffrement.clone(),
+        cle_kek: base.cfg.cle_kek.clone(),
         limites: Limites::default(),
         expediteur: expediteur.clone(),
         registre: Registre::default(),

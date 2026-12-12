@@ -45,7 +45,7 @@ async fn init_sqlite_pool_headless() -> Result<sqlx::SqlitePool, sqlx::Error> {
 
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| sqlx::Error::Io(e))?;
+            std::fs::create_dir_all(parent).map_err(sqlx::Error::Io)?;
         }
     }
 

@@ -13,6 +13,7 @@ pub mod licence;
 pub mod permission;
 pub mod principal;
 pub mod recuperation;
+pub mod scellement;
 pub mod sync;
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request};
@@ -35,8 +36,11 @@ pub struct Config {
     pub cle_jetons: Signataire,
     pub cle_licences: Signataire,
     pub cle_hmac_licences: Vec<u8>,
-    /// Clé AES-256 du chiffrement au repos (secrets TOTP).
+    /// Clé AES-256 du chiffrement au repos (secrets TOTP, fichiers).
     pub cle_chiffrement: Vec<u8>,
+    /// Clé maîtresse (KEK, AES-256) : chiffre les clés de données des
+    /// organisations (D-18, voir `scellement`). Distincte de `cle_chiffrement`.
+    pub cle_kek: Vec<u8>,
     pub registre: sync::Registre,
     pub limites: Limites,
     /// Dossier des fichiers chiffrés.
@@ -131,6 +135,13 @@ impl Etat {
         if cle_hmac_licences.len() < 32 {
             return Err("STARDUST_CLE_HMAC_LICENCES : 32 octets au moins".into());
         }
+        let cle_kek = secret("STARDUST_KEK")?;
+        if cle_kek.len() != 32 {
+            return Err("STARDUST_KEK : 32 octets exactement".into());
+        }
+        if cle_kek == cle_chiffrement {
+            return Err("STARDUST_KEK doit différer de STARDUST_CLE_CHIFFREMENT (une clé, un usage)".into());
+        }
         let registre = match std::env::var("STARDUST_REGISTRE_ENTITES") {
             Ok(chemin) => sync::Registre::depuis_json(
                 &std::fs::read_to_string(&chemin).map_err(|e| format!("registre {chemin} : {e}"))?,
@@ -143,6 +154,7 @@ impl Etat {
             cle_licences: Signataire::depuis_pkcs8(&secret("STARDUST_CLE_LICENCES")?)?,
             cle_hmac_licences,
             cle_chiffrement,
+            cle_kek,
             registre,
             limites: Limites::production(),
             dossier_fichiers: std::env::var("STARDUST_DOSSIER_FICHIERS").map_err(|_| "variable STARDUST_DOSSIER_FICHIERS absente")?.into(),

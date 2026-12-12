@@ -41,7 +41,9 @@ pub async fn enroler(
     }
     let mut tx = etat.pool.begin().await?;
     // Verrou de la licence : deux enrôlements simultanés ne dépassent pas le plafond.
-    let licence: Option<(Uuid, i32, String, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
+    /// (id, appareils_max, offre, modules, expire_le)
+    type LigneLicence = (Uuid, i32, String, Vec<String>, DateTime<Utc>);
+    let licence: Option<LigneLicence> = sqlx::query_as(
         "SELECT id, appareils_max, offre, modules, expire_le FROM plateforme.licence
           WHERE organisation_id = $1 AND revoquee_le IS NULL AND expire_le > now()
           ORDER BY expire_le DESC LIMIT 1 FOR UPDATE",

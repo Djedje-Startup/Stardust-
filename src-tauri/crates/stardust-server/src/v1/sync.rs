@@ -6,6 +6,7 @@ use super::auth::auditer;
 use super::permission::{a_permission, Portee};
 use super::erreur::{ErreurApi, Resultat};
 use super::principal::PrincipalAppareil;
+use super::scellement::{self, CLE_SCELLE, CLE_SENSIBLE};
 use super::{Corps, Etat};
 use axum::extract::{Query, State};
 use axum::Json;
@@ -84,6 +85,11 @@ pub struct Colonne {
     pub obligatoire: bool,
     #[serde(default)]
     pub valeurs: Option<Vec<Value>>,
+    /// D-18 : colonne calculée par chaque poste à partir de `derivee_de`
+    /// (index de recherche sur une valeur chiffrée, propre à la clé du
+    /// poste) : elle ne voyage jamais et n'est pas gardée par le serveur.
+    #[serde(default)]
+    pub derivee_de: Option<String>,
 }
 
 /// Taille maximale d'une ligne reçue (JSON sérialisé). Les fichiers passent
@@ -97,11 +103,16 @@ fn type_conforme(t: TypeColonne, v: &Value) -> bool {
         TypeColonne::Booleen => v.is_boolean() || matches!(v.as_i64(), Some(0 | 1)),
         TypeColonne::Texte => v.is_string(),
         TypeColonne::Date => v.is_string() || v.is_number(),
+        // `$octets` : octets ordinaires ; `$sensible` : valeur sensible en clair,
+        // scellée par le serveur à la réception (D-18, voir `scellement`).
         TypeColonne::Octets => v.as_object().is_some_and(|o| {
-            o.len() == 1 && o.get("$octets").and_then(Value::as_str).is_some_and(|b| {
-                use base64::Engine as _;
-                base64::engine::general_purpose::STANDARD.decode(b).is_ok()
-            })
+            o.len() == 1
+                && [ "$octets", CLE_SENSIBLE ].iter().any(|m| {
+                    o.get(*m).and_then(Value::as_str).is_some_and(|b| {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD.decode(b).is_ok()
+                    })
+                })
         }),
         // valeur simple, ou octets encodés ; jamais un tableau ni un objet quelconque
         TypeColonne::Libre => !v.is_array() && (!v.is_object() || type_conforme(TypeColonne::Octets, v)),
@@ -117,15 +128,18 @@ pub fn verifier_donnees(e: &EntiteDeclaree, donnees: &Value, suppression: bool) 
     if donnees.to_string().len() > TAILLE_MAX_LIGNE {
         return Some("Ligne trop volumineuse.".into());
     }
-    for k in o.keys() {
-        if !e.colonnes.iter().any(|c| &c.nom == k) {
+    for (k, v) in o {
+        let Some(c) = e.colonnes.iter().find(|c| &c.nom == k) else {
             return Some(format!("Champ inconnu : {k}."));
+        };
+        if c.derivee_de.is_some() && !v.is_null() {
+            return Some(format!("Champ calculé par chaque poste, à ne pas envoyer : {k}."));
         }
     }
     if suppression {
         return None; // seule la clé voyage
     }
-    for c in &e.colonnes {
+    for c in e.colonnes.iter().filter(|c| c.derivee_de.is_none()) {
         match o.get(&c.nom) {
             None | Some(Value::Null) => {
                 if c.obligatoire {
@@ -207,6 +221,13 @@ impl Registre {
             for p in &e.parents {
                 if !self.0.contains_key(&p.entite) {
                     return Err(format!("registre : {} dépend de {}, non déclarée", e.nom, p.entite));
+                }
+            }
+            for c in &e.colonnes {
+                if let Some(source) = &c.derivee_de {
+                    if !e.colonnes.iter().any(|s| &s.nom == source && s.derivee_de.is_none()) {
+                        return Err(format!("registre : {}.{} dérive de {source}, absente", e.nom, c.nom));
+                    }
                 }
             }
         }
@@ -300,6 +321,8 @@ pub async fn pousser(State(etat): State<Arc<Etat>>, a: PrincipalAppareil, Corps(
 
     let mut resultats = Vec::with_capacity(d.operations.len());
     let mut droits: HashMap<Permission, bool> = HashMap::new();
+    // Clé de données de l'organisation, lue (ou créée) une fois par lot.
+    let mut dek: Option<[u8; 32]> = None;
     for op in &d.operations {
         // Permission d'écriture de l'entité (calculée une fois par lot).
         if let Some(ent) = etat.cfg.registre.entite(&op.entite) {
@@ -313,7 +336,7 @@ pub async fn pousser(State(etat): State<Arc<Etat>>, a: PrincipalAppareil, Corps(
             }
         }
         sqlx::query("SAVEPOINT op").execute(&mut *tx).await?;
-        match appliquer(&etat, &mut tx, org, &a, op, &mut version).await {
+        match appliquer(&etat, &mut tx, org, &a, op, &mut version, &mut dek).await {
             Ok(r) => {
                 sqlx::query("RELEASE SAVEPOINT op").execute(&mut *tx).await?;
                 resultats.push(r);
@@ -350,6 +373,7 @@ async fn appliquer(
     a: &PrincipalAppareil,
     op: &Operation,
     version: &mut i64,
+    dek: &mut Option<[u8; 32]>,
 ) -> Result<ResultatOperation, sqlx::Error> {
     let (Ok(op_id), Ok(entite_id)) = (Uuid::parse_str(&op.op_id), Uuid::parse_str(&op.entite_id)) else {
         return Ok(rejet(op, "requete_invalide", "Identifiant d'opération ou d'entité invalide."));
@@ -418,21 +442,36 @@ async fn appliquer(
     if let Some((v, donnees_serveur)) = &courant {
         if *v != op.version_serveur_connue {
             // Jamais résolu en silence (9.5) : le client tranche selon la règle.
+            let mut donnees_serveur = donnees_serveur.clone();
+            if scellement::contient(&donnees_serveur, CLE_SCELLE) {
+                let cle = cle_donnees(etat, c, org, dek, false).await?;
+                scellement::ouvrir(&cle, org, &op.entite, entite_id, &mut donnees_serveur).map_err(sqlx::Error::Protocol)?;
+            }
             return Ok(ResultatOperation::Conflit {
                 op_id: op.op_id.clone(),
                 version_serveur: *v,
-                donnees_serveur: donnees_serveur.clone(),
+                donnees_serveur,
                 regle: regle.nom().into(),
             });
         }
     }
-    // 5. Écriture et nouvelle version.
-    *version += 1;
+    // 5. Valeurs sensibles scellées (D-18) : jamais gardées en clair.
     let supprime = op.operation == NatureOperation::Suppression;
     let donnees = match (&courant, supprime) {
         (Some((_, d)), true) => d.clone(), // suppression logique : on garde le dernier état
-        _ => op.donnees.clone(),
+        _ => {
+            let mut d = op.donnees.clone();
+            if scellement::contient(&d, CLE_SENSIBLE) {
+                let cle = cle_donnees(etat, c, org, dek, true).await?;
+                if let Err(raison) = scellement::sceller(&cle, org, &op.entite, entite_id, &mut d) {
+                    return Ok(rejet(op, "donnees_invalides", &raison));
+                }
+            }
+            d
+        }
     };
+    // 6. Écriture et nouvelle version.
+    *version += 1;
     sqlx::query(
         "INSERT INTO sync.donnees (organisation_id, entite, entite_id, version_serveur, row_version, supprime, donnees)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -459,6 +498,31 @@ async fn appliquer(
     Ok(r)
 }
 
+/// Clé de données de l'organisation (cache du lot). `creer` : à la première
+/// valeur sensible reçue. Sans `creer`, son absence est une incohérence.
+async fn cle_donnees(etat: &Etat, c: &mut PgConnection, org: Uuid, cache: &mut Option<[u8; 32]>, creer: bool) -> Result<[u8; 32], sqlx::Error> {
+    if cache.is_none() {
+        *cache = scellement::cle_donnees(&etat.cfg.cle_kek, c, org, creer).await?;
+    }
+    cache.ok_or_else(|| sqlx::Error::Protocol(format!("valeurs scellées sans clé de données (organisation {org})")))
+}
+
+/// Clé de données, seulement si une ligne à rendre porte une valeur scellée.
+async fn cle_pour_ouvrir<'a>(etat: &Etat, c: &mut PgConnection, org: Uuid, mut donnees: impl Iterator<Item = &'a Value>) -> Resultat<Option<[u8; 32]>> {
+    if !donnees.any(|d| scellement::contient(d, CLE_SCELLE)) {
+        return Ok(None);
+    }
+    Ok(Some(cle_donnees(etat, c, org, &mut None, false).await.map_err(ErreurApi::interne)?))
+}
+
+/// `$scelle` → `$sensible` avant de rendre une ligne au poste.
+fn ouvrir_pour_le_poste(cle: Option<&[u8; 32]>, org: Uuid, entite: &str, id: Uuid, donnees: &mut Value) -> Resultat<()> {
+    match cle {
+        Some(k) => scellement::ouvrir(k, org, entite, id, donnees).map_err(ErreurApi::interne),
+        None => Ok(()),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParamsTirer {
@@ -483,13 +547,17 @@ pub async fn tirer(State(etat): State<Arc<Etat>>, a: PrincipalAppareil, Query(p)
     .bind(&lisibles)
     .fetch_all(&mut *tx)
     .await?;
+    let cle = cle_pour_ouvrir(&etat, &mut tx, a.organisation_id, lignes.iter().map(|l| &l.4)).await?;
     tx.commit().await?;
     let encore = lignes.len() as i64 > limite;
     let elements: Vec<Changement> = lignes
         .into_iter()
         .take(limite as usize)
-        .map(|(entite, id, v, supprime, donnees)| Changement { entite, entite_id: id.to_string(), version_serveur: v, supprime, donnees })
-        .collect();
+        .map(|(entite, id, v, supprime, mut donnees)| {
+            ouvrir_pour_le_poste(cle.as_ref(), a.organisation_id, &entite, id, &mut donnees)?;
+            Ok(Changement { entite, entite_id: id.to_string(), version_serveur: v, supprime, donnees })
+        })
+        .collect::<Resultat<_>>()?;
     let curseur_suivant = elements.last().map(|c| c.version_serveur).unwrap_or(p.depuis.max(0));
     Ok(Json(ReponseTirer { elements, curseur_suivant, encore }))
 }
@@ -544,13 +612,17 @@ pub async fn amorcage(State(etat): State<Arc<Etat>>, a: PrincipalAppareil, Query
     .bind(limite + 1)
     .fetch_all(&mut *tx)
     .await?;
+    let cle = cle_pour_ouvrir(&etat, &mut tx, a.organisation_id, lignes.iter().map(|l| &l.3)).await?;
     tx.commit().await?;
     let encore = lignes.len() as i64 > limite;
     let elements: Vec<Changement> = lignes
         .into_iter()
         .take(limite as usize)
-        .map(|(id, v, supprime, donnees)| Changement { entite: p.entite.clone(), entite_id: id.to_string(), version_serveur: v, supprime, donnees })
-        .collect();
+        .map(|(id, v, supprime, mut donnees)| {
+            ouvrir_pour_le_poste(cle.as_ref(), a.organisation_id, &p.entite, id, &mut donnees)?;
+            Ok(Changement { entite: p.entite.clone(), entite_id: id.to_string(), version_serveur: v, supprime, donnees })
+        })
+        .collect::<Resultat<_>>()?;
     let curseur_suivant = if encore { elements.last().map(|c| c.entite_id.clone()) } else { None };
     Ok(Json(ReponseAmorcage { elements, curseur_suivant, version_serveur: version }))
 }
@@ -577,6 +649,34 @@ mod tests {
         assert!(Registre::default().declarer(b.clone()).valider().is_err(), "parent non déclaré");
         let a_cyclique = a.parent("id_b", "b");
         assert!(Registre::default().declarer(a_cyclique).declarer(b).valider().is_err(), "cycle");
+    }
+
+    /// D-18 : un index de recherche (propre à la clé de chaque poste) ne voyage
+    /// jamais ; une valeur sensible en clair est un type `octets` admis.
+    #[test]
+    fn les_colonnes_derivees_ne_voyagent_pas_et_les_valeurs_sensibles_sont_admises() {
+        let e: EntiteDeclaree = serde_json::from_value(json!({
+            "nom": "Personne", "regle": "local_gagne",
+            "lecture": { "module": "m", "action": "lire" }, "ecriture": { "module": "m", "action": "ecrire" },
+            "colonnes": [
+                { "nom": "id", "type": "texte", "obligatoire": true },
+                { "nom": "email", "type": "octets", "obligatoire": true },
+                { "nom": "email_bidx", "type": "octets", "obligatoire": true, "derivee_de": "email" }
+            ]
+        }))
+        .unwrap();
+        let sensible = json!({ "id": "p", "email": { "$sensible": "YWRhQGV4ZW1wbGUub3Jn" } });
+        assert_eq!(verifier_donnees(&e, &sensible, false), None, "dérivée obligatoire mais absente : admise");
+        let mut avec_index = sensible.clone();
+        avec_index["email_bidx"] = json!({ "$octets": "AAEC" });
+        assert!(verifier_donnees(&e, &avec_index, false).unwrap().contains("calculé par chaque poste"));
+        assert!(verifier_donnees(&e, &json!({ "id": "p", "email": { "$sensible": "%%%" } }), false).is_some(), "base64 invalide");
+        assert!(verifier_donnees(&e, &json!({ "id": "p", "email": { "$scelle": "AAEC" } }), false).is_some(), "$scelle ne vient jamais d'un poste");
+
+        let mut orpheline = e.clone();
+        orpheline.colonnes[2].derivee_de = Some("absente".into());
+        assert!(Registre::default().declarer(orpheline).valider().is_err(), "dérivée d'une colonne absente");
+        assert!(Registre::default().declarer(e).valider().is_ok());
     }
 }
 

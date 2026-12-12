@@ -31,11 +31,14 @@ async fn main() {
             let present = |nom: &str| existant.lines().any(|l| l.trim_start().starts_with(&format!("{nom}=")));
             let mut f = std::fs::OpenOptions::new().append(true).create(true).open(chemin)
                 .unwrap_or_else(|e| quitter(&format!("{chemin} : {e}")));
-            let cles: [(&str, fn() -> Vec<u8>); 4] = [
+            type Generateur = fn() -> Vec<u8>;
+            let cles: [(&str, Generateur); 5] = [
                 ("STARDUST_CLE_JETONS", crypto::Signataire::nouvelle_pkcs8),
                 ("STARDUST_CLE_LICENCES", crypto::Signataire::nouvelle_pkcs8),
                 ("STARDUST_CLE_HMAC_LICENCES", || crypto::aleatoire::<32>().to_vec()),
                 ("STARDUST_CLE_CHIFFREMENT", || crypto::aleatoire::<32>().to_vec()),
+                // D-18 : clé maîtresse des clés de données des organisations.
+                ("STARDUST_KEK", || crypto::aleatoire::<32>().to_vec()),
             ];
             let mut ajoutees = Vec::new();
             for (nom, generer) in cles {

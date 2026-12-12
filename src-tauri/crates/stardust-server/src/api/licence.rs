@@ -812,7 +812,7 @@ pub async fn validate_challenge(
         "#
     )
     .bind(&req.challenge)
-    .bind(&licence_id)  // ✅ UUID, pas String
+    .bind(licence_id)  // ✅ UUID, pas String
     .bind(&req.device_id)
     .bind(expires_at)
     .execute(&**pool)
