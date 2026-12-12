@@ -306,6 +306,7 @@ async fn le_jeton_de_licence_est_signe_et_lie_a_l_appareil() {
         crypto::verifier(r["jeton_licence"].as_str().unwrap(), &e.cfg.cle_licences, "licence+jwt").expect("signature valide");
     assert_eq!(j.jkt, crypto::jkt(a.paire.public_key().as_ref()));
     assert_eq!(j.modules, vec!["noyau", "module_a"]);
+    assert_eq!(j.offre, "essai", "l'offre de la licence est signée dans le jeton");
     assert_eq!(j.organisation_id, r["organisation_id"].as_str().unwrap());
     // la clé des jetons d'accès ne le valide pas
     assert!(crypto::verifier::<Value>(r["jeton_licence"].as_str().unwrap(), &e.cfg.cle_jetons, "licence+jwt").is_none());

@@ -70,6 +70,10 @@ pub struct ReclamationsLicence {
     /// Empreinte (SHA-256, base64url) de la clé publique de l'appareil.
     pub jkt: String,
     pub empreinte_materielle: String,
+    /// Offre commerciale de la licence (fixe les fonctions accessibles hors
+    /// ligne). Absente des jetons émis avant le 2026-12-12 : chaîne vide.
+    #[serde(default)]
+    pub offre: String,
     pub modules: Vec<String>,
     pub emis_le: i64,
     pub expire_le: i64,

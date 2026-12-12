@@ -24,22 +24,19 @@ fn suffixe(cle_normalisee: &str) -> String {
     cle_normalisee[cle_normalisee.len() - 4..].to_string()
 }
 
-/// licence, organisation, appareil, jkt, modules, expiration.
-type LigneReactivation = (Uuid, Uuid, Uuid, String, Vec<String>, DateTime<Utc>);
+/// licence, organisation, appareil, jkt, offre, modules, expiration.
+type LigneReactivation = (Uuid, Uuid, Uuid, String, String, Vec<String>, DateTime<Utc>);
+
+/// Ce que la licence accorde : signé dans le jeton de chaque appareil.
+pub struct Droits {
+    pub offre: String,
+    pub modules: Vec<String>,
+    pub expire_le: DateTime<Utc>,
+}
 
 /// Signe le jeton de licence d'un appareil.
-// Un argument par revendication signée du jeton (spécification 7.3).
-#[allow(clippy::too_many_arguments)]
-pub fn jeton_licence(
-    etat: &Etat,
-    licence_id: Uuid,
-    org: Uuid,
-    appareil_id: Uuid,
-    jkt: &str,
-    empreinte_materielle: &[u8],
-    modules: Vec<String>,
-    expire_le: DateTime<Utc>,
-) -> String {
+pub fn jeton_licence(etat: &Etat, licence_id: Uuid, org: Uuid, appareil_id: Uuid, jkt: &str, empreinte_materielle: &[u8], droits: Droits) -> String {
+    let Droits { offre, modules, expire_le } = droits;
     let t = maintenant();
     let expire = expire_le.timestamp();
     etat.cfg.cle_licences.signer(
@@ -50,6 +47,7 @@ pub fn jeton_licence(
             appareil_id: appareil_id.to_string(),
             jkt: jkt.to_string(),
             empreinte_materielle: crypto::b64(empreinte_materielle),
+            offre,
             modules,
             emis_le: t,
             expire_le: expire,
@@ -143,18 +141,18 @@ pub async fn activer(
         .execute(&mut *tx)
         .await?;
     // 1. Consommer la clé : une instruction, atomique (verrou de ligne).
-    let consommee: Option<(Uuid, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
+    let consommee: Option<(Uuid, String, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
         "UPDATE plateforme.licence
             SET utilisee_le = now(), organisation_id = $2, row_version = row_version + 1
           WHERE cle_empreinte = $1 AND utilisee_le IS NULL AND revoquee_le IS NULL AND expire_le > now()
-      RETURNING id, modules, expire_le",
+      RETURNING id, offre, modules, expire_le",
     )
     .bind(&empreinte_cle)
     .bind(org)
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((licence_id, modules, expire_le)) = consommee else {
+    let Some((licence_id, offre, modules, expire_le)) = consommee else {
         tx.rollback().await?;
         return reactiver_ou_refuser(&etat, &empreinte_cle, &canon, &preuve.cle_publique, &empreinte_materielle).await;
     };
@@ -205,7 +203,7 @@ pub async fn activer(
     };
     tx.commit().await?;
 
-    let jeton = jeton_licence(&etat, licence_id, org, appareil_id, &jkt, &empreinte_materielle, modules, expire_le);
+    let jeton = jeton_licence(&etat, licence_id, org, appareil_id, &jkt, &empreinte_materielle, Droits { offre, modules, expire_le });
     Ok((StatusCode::CREATED, Json(ReponseActivation {
         organisation_id: org.to_string(),
         appareil_id: appareil_id.to_string(),
@@ -319,7 +317,7 @@ async fn reactiver_ou_refuser(
     empreinte_materielle: &[u8],
 ) -> Resultat<(StatusCode, Json<ReponseActivation>)> {
     let ligne: Option<LigneReactivation> = sqlx::query_as(
-        "SELECT l.id, a.organisation_id, a.id, a.jkt, l.modules, l.expire_le
+        "SELECT l.id, a.organisation_id, a.id, a.jkt, l.offre, l.modules, l.expire_le
            FROM plateforme.licence l JOIN plateforme.appareil a ON a.licence_id = l.id
           WHERE l.cle_empreinte = $1 AND a.cle_publique = $2 AND a.empreinte_materielle = $3
             AND a.revoque_le IS NULL AND l.revoquee_le IS NULL AND l.expire_le > now()",
@@ -331,9 +329,9 @@ async fn reactiver_ou_refuser(
     .await?;
     let mut c = etat.pool.acquire().await?;
     match ligne {
-        Some((licence_id, org, appareil_id, jkt, modules, expire_le)) => {
+        Some((licence_id, org, appareil_id, jkt, offre, modules, expire_le)) => {
             auditer(&mut c, Some(org), &appareil_id.to_string(), "licence.reactivation", json!({ "licence_id": licence_id })).await?;
-            let jeton = jeton_licence(etat, licence_id, org, appareil_id, &jkt, empreinte_materielle, modules, expire_le);
+            let jeton = jeton_licence(etat, licence_id, org, appareil_id, &jkt, empreinte_materielle, Droits { offre, modules, expire_le });
             Ok((StatusCode::OK, Json(ReponseActivation {
                 organisation_id: org.to_string(),
                 appareil_id: appareil_id.to_string(),
@@ -351,8 +349,8 @@ async fn reactiver_ou_refuser(
 
 /// `POST /licences/jeton` — renouvelle le jeton de licence de l'appareil appelant.
 pub async fn renouveler(State(etat): State<Arc<Etat>>, a: PrincipalAppareil) -> Resultat<Json<JetonLicence>> {
-    let (jkt, empreinte, modules, expire_le): (String, Vec<u8>, Vec<String>, DateTime<Utc>) = sqlx::query_as(
-        "SELECT a.jkt, a.empreinte_materielle, l.modules, l.expire_le
+    let (jkt, empreinte, offre, modules, expire_le): (String, Vec<u8>, String, Vec<String>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT a.jkt, a.empreinte_materielle, l.offre, l.modules, l.expire_le
            FROM plateforme.appareil a JOIN plateforme.licence l ON l.id = a.licence_id
           WHERE a.id = $1 AND a.organisation_id = $2",
     )
@@ -360,6 +358,6 @@ pub async fn renouveler(State(etat): State<Arc<Etat>>, a: PrincipalAppareil) -> 
     .bind(a.organisation_id)
     .fetch_one(&etat.pool)
     .await?;
-    let jeton = jeton_licence(&etat, a.licence_id, a.organisation_id, a.appareil_id, &jkt, &empreinte, modules, expire_le);
+    let jeton = jeton_licence(&etat, a.licence_id, a.organisation_id, a.appareil_id, &jkt, &empreinte, Droits { offre, modules, expire_le });
     Ok(Json(JetonLicence { jeton_licence: jeton }))
 }

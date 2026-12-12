@@ -41,15 +41,15 @@ pub async fn enroler(
     }
     let mut tx = etat.pool.begin().await?;
     // Verrou de la licence : deux enrôlements simultanés ne dépassent pas le plafond.
-    let licence: Option<(Uuid, i32, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT id, appareils_max, modules, expire_le FROM plateforme.licence
+    let licence: Option<(Uuid, i32, String, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, appareils_max, offre, modules, expire_le FROM plateforme.licence
           WHERE organisation_id = $1 AND revoquee_le IS NULL AND expire_le > now()
           ORDER BY expire_le DESC LIMIT 1 FOR UPDATE",
     )
     .bind(org)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((licence_id, max, modules, expire_le)) = licence else { return Err(ErreurApi::licence()) };
+    let Some((licence_id, max, offre, modules, expire_le)) = licence else { return Err(ErreurApi::licence()) };
     // Même poste déjà enrôlé : idempotent.
     let existant: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM plateforme.appareil WHERE licence_id = $1 AND empreinte_materielle = $2 AND cle_publique = $3 AND revoque_le IS NULL",
@@ -82,7 +82,7 @@ pub async fn enroler(
         }
     };
     tx.commit().await?;
-    let jeton = jeton_licence(&etat, licence_id, org, appareil_id, &preuve.jkt, &empreinte, modules, expire_le);
+    let jeton = jeton_licence(&etat, licence_id, org, appareil_id, &preuve.jkt, &empreinte, super::licence::Droits { offre, modules, expire_le });
     Ok((statut, Json(ReponseEnrolement { appareil_id: appareil_id.to_string(), jeton_licence: jeton })))
 }
 
