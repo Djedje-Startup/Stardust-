@@ -730,6 +730,40 @@ async fn enrolement_dans_la_limite_puis_revocation() {
     assert_eq!(appel(&e, "GET", "/api/v1/sync/etat", None, &d(&a, &jeton, "GET", "/api/v1/sync/etat")).await.0, StatusCode::UNAUTHORIZED);
 }
 
+/// A3 (2026-12-12) : un PC qui a perdu son trousseau (nouvelle clé
+/// d'appareil, même empreinte matérielle) est refusé tant que son ancien
+/// poste est actif, puis accepté une fois l'ancien poste révoqué. Avant, la
+/// contrainte d'unicité comptait aussi les postes révoqués : la machine était
+/// bloquée pour toujours.
+#[tokio::test]
+async fn une_machine_dont_le_poste_est_revoque_peut_etre_enrolee_a_nouveau() {
+    let e = etat().await;
+    let a = Appareil::nouveau();
+    let (_, r) = activer(&e, &a, &licence(&e, "ok").await, &email()).await; // offre : 3 postes
+    let jeton = r["jetons"]["jeton_acces"].as_str().unwrap().to_string();
+    let p = "/api/v1/appareils/enroler";
+    let enroler = |n: &Appareil| {
+        let corps = json!({ "cle_publique": crypto::b64(n.paire.public_key().as_ref()), "empreinte_materielle": crypto::b64(&n.empreinte), "nom": "P" });
+        let h = vec![("authorization", format!("Bearer {jeton}")), ("dpop", n.dpop("POST", p))];
+        let e = e.clone();
+        async move { appel(&e, "POST", p, Some(corps), &h).await }
+    };
+    let ancien = Appareil::nouveau();
+    let (s, ra) = enroler(&ancien).await;
+    assert_eq!(s, StatusCode::CREATED, "{ra}");
+    // Même machine, trousseau perdu : nouvelle clé, même empreinte.
+    let meme_machine = Appareil { paire: Ed25519KeyPair::from_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(), empreinte: ancien.empreinte };
+    let (s, r) = enroler(&meme_machine).await;
+    assert_eq!((s, r["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("validation")), "ancien poste encore actif : {r}");
+    let chemin = format!("/api/v1/appareils/{}", ra["appareil_id"].as_str().unwrap());
+    assert_eq!(appel(&e, "DELETE", &chemin, None, &[("authorization", format!("Bearer {jeton}"))]).await.0, StatusCode::NO_CONTENT);
+    let (s, r) = enroler(&meme_machine).await;
+    assert_eq!(s, StatusCode::CREATED, "ancien poste révoqué : la machine est enrôlée à nouveau ({r})");
+    // Une troisième clé sur la même machine : refusée, le poste ré-enrôlé est actif.
+    let troisieme = Appareil { paire: Ed25519KeyPair::from_pkcs8(&Signataire::nouvelle_pkcs8()).unwrap(), empreinte: ancien.empreinte };
+    assert_eq!(enroler(&troisieme).await.0, StatusCode::UNPROCESSABLE_ENTITY, "un seul poste actif par machine et par licence");
+}
+
 async fn r_appareil(e: &Etat, a: &Appareil) -> Uuid {
     sqlx::query_scalar("SELECT id FROM plateforme.appareil WHERE jkt = $1")
         .bind(crypto::jkt(a.paire.public_key().as_ref())).fetch_one(&e.pool).await.unwrap()

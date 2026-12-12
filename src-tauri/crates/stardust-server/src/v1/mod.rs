@@ -146,7 +146,12 @@ impl Etat {
             Ok(chemin) => sync::Registre::depuis_json(
                 &std::fs::read_to_string(&chemin).map_err(|e| format!("registre {chemin} : {e}"))?,
             )?,
-            Err(_) => sync::Registre::default(),
+            Err(_) => {
+                // Sans registre, toute opération de synchronisation est refusée
+                // (« entité non synchronisable ») : le dire dès le démarrage.
+                log::warn!("STARDUST_REGISTRE_ENTITES absente : registre vide, aucune entité ne sera synchronisée");
+                sync::Registre::default()
+            }
         };
         Ok(Config {
             url_publique: std::env::var("STARDUST_URL_PUBLIQUE").map_err(|_| "variable STARDUST_URL_PUBLIQUE absente")?,

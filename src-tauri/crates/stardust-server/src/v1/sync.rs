@@ -362,7 +362,12 @@ pub async fn pousser(State(etat): State<Arc<Etat>>, a: PrincipalAppareil, Corps(
     Ok(Json(ReponsePousser { resultats }))
 }
 
+/// Tout rejet est journalisé (entité, opération, code, motif) : le motif ne
+/// nomme que des champs, jamais une valeur. Sans ce journal, un poste dont les
+/// données sont refusées ne laisse aucune trace côté serveur (essai réel
+/// 2026-12-12). `{:?}` neutralise un nom de champ forgé (sauts de ligne).
 fn rejet(op: &Operation, code: &str, detail: &str) -> ResultatOperation {
+    log::warn!("sync : opération {:?} sur {:?} rejetée ({code}) : {detail:?}", op.op_id, op.entite);
     ResultatOperation::Rejete { op_id: op.op_id.clone(), code: code.into(), detail: detail.into() }
 }
 
