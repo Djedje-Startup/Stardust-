@@ -56,20 +56,15 @@ fn duree_rafraichissement(aud: Audience) -> &'static str {
 
 // ---------------------------------------------------------------- mots de passe
 
-/// Politique (5.6 / D-007) : 12 caractères au moins, pas de mot de passe courant.
+/// Mots propres aux produits, refusés comme des mots courants.
+const MOTS_INTERDITS_PRODUITS: &[&str] = &["stardust", "djedje", "djecore", "zenith", "surya"];
+
+/// Politique (5.6 / D-007) : la règle partagée `stardust_contrat::mot_de_passe`
+/// (12 à 128 caractères, une lettre et un chiffre, ni mot de passe courant même
+/// déguisé, ni suite ou répétition), la même que celle des clients.
 pub fn valider_mot_de_passe(mdp: &str) -> Resultat<()> {
-    const COURANTS: &[&str] = &[
-        "motdepasse123", "azertyuiop12", "123456789012", "password1234", "qwertyuiop12",
-        "administrateur", "motdepasse1234", "000000000000", "111111111111", "azerty123456",
-    ];
-    let n = mdp.chars().count();
-    if !(12..=256).contains(&n) || COURANTS.contains(&mdp.to_lowercase().as_str()) {
-        return Err(ErreurApi::new(
-            CodeErreur::Validation,
-            "Le mot de passe doit compter au moins 12 caractères et ne pas être un mot de passe courant.",
-        ));
-    }
-    Ok(())
+    stardust_contrat::mot_de_passe::evaluer(mdp, MOTS_INTERDITS_PRODUITS)
+        .map_err(|faiblesse| ErreurApi::new(CodeErreur::Validation, faiblesse.to_string()))
 }
 
 pub async fn hacher(mdp: String) -> Resultat<String> {

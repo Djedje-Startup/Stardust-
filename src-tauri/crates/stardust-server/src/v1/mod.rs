@@ -8,6 +8,7 @@ pub mod appareil;
 pub mod auth;
 pub mod crypto;
 pub mod erreur;
+pub mod essais;
 pub mod fichier;
 pub mod licence;
 pub mod permission;
@@ -201,6 +202,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/api/v1/licences/jeton", "appareil"),
     ("GET", "/api/v1/licences/revocations", "appareil"),
     ("POST", "/api/v1/appareils/enroler", "noyau.appareils:enroler"),
+    ("POST", "/api/v1/appareils/statut", "preuve_appareil"),
     ("DELETE", "/api/v1/appareils/:id", "noyau.appareils:revoquer"),
     ("GET", "/api/v1/offres/publiques", "publique"),
     ("POST", "/api/v1/admin/licences", "plateforme"),
@@ -227,6 +229,7 @@ pub fn routeur(etat: Arc<Etat>) -> Router {
         .route("/licences/jeton", post(licence::renouveler))
         .route("/licences/revocations", get(appareil::revocations))
         .route("/appareils/enroler", post(appareil::enroler))
+        .route("/appareils/statut", post(appareil::statut))
         .route("/appareils/:id", delete(appareil::revoquer))
         .route("/offres/publiques", get(appareil::offres_publiques))
         .route("/admin/licences", post(licence::creer))

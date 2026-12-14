@@ -1,4 +1,5 @@
-//! Postes d'une organisation : enrôlement, révocation, liste de révocation (8.2, 8.5).
+//! Postes d'une organisation : enrôlement, révocation, liste de révocation,
+//! statut signé d'un poste (8.2, 8.5).
 
 use super::auth::auditer;
 use super::crypto;
@@ -104,6 +105,39 @@ pub async fn revoquer(State(etat): State<Arc<Etat>>, p: Principal, Path(id): Pat
     auditer(&mut tx, Some(org), &p.personne_id.to_string(), "appareil.revocation", json!({ "appareil_id": id })).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /appareils/statut` — statut **signé** du poste qui présente la preuve
+/// (8.5). Sans jeton : un poste révoqué n'a plus de session, c'est justement
+/// lui qui doit l'apprendre. La preuve DPoP établit la possession de la clé ;
+/// une clé inconnue reçoit la réponse d'une ressource absente.
+pub async fn statut(
+    State(etat): State<Arc<Etat>>,
+    ip: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    entetes: HeaderMap,
+    methode: Method,
+    uri: OriginalUri,
+) -> Resultat<Json<ReponseStatutAppareil>> {
+    etat.limiter("statut_ip", &super::auth::ip_de(&ip), etat.cfg.limites.activation_ip)?;
+    let preuve = preuve_optionnelle(&etat, &entetes, &methode, &uri)?
+        .ok_or_else(|| ErreurApi::new(CodeErreur::PreuveAppareilInvalide, "Preuve d'appareil invalide."))?;
+    let ligne: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "SELECT a.id, a.organisation_id, (a.revoque_le IS NOT NULL OR l.revoquee_le IS NOT NULL)
+           FROM plateforme.appareil a JOIN plateforme.licence l ON l.id = a.licence_id
+          WHERE a.jkt = $1",
+    )
+    .bind(&preuve.jkt)
+    .fetch_optional(&etat.pool)
+    .await?;
+    let Some((appareil_id, organisation_id, revoque)) = ligne else { return Err(ErreurApi::introuvable()) };
+    let s = StatutAppareil {
+        appareil_id: appareil_id.to_string(),
+        organisation_id: organisation_id.to_string(),
+        jkt: preuve.jkt,
+        revoque,
+        emis_le: maintenant(),
+    };
+    Ok(Json(ReponseStatutAppareil { statut: etat.cfg.cle_licences.signer(TYP_STATUT_APPAREIL, &s) }))
 }
 
 /// `GET /licences/revocations` — liste signée ; la série ne décroît jamais

@@ -24,7 +24,8 @@ async fn etat() -> Arc<Etat> {
 
 async fn etat_avec(limites: Limites) -> Arc<Etat> {
     dotenv::from_path("../../.env").ok();
-    let url = std::env::var("DATABASE_URL_V1_APP").expect("DATABASE_URL_V1_APP (voir scripts/roles_dev.sql)");
+    // Base d'essai, jamais celle de développement (scripts/base_essais.sql).
+    let url = stardust_server::v1::essais::base_essais().await;
     let pool = sqlx::postgres::PgPoolOptions::new().max_connections(30).connect(&url).await.expect("PostgreSQL");
     Etat::new(pool, Config {
         url_publique: URL.into(),
@@ -94,7 +95,7 @@ impl Appareil {
             "appareil": { "cle_publique": crypto::b64(self.paire.public_key().as_ref()),
                           "empreinte_materielle": crypto::b64(&self.empreinte), "nom": "Poste 1" },
             "organisation": { "nom": format!("Organisation {email}") },
-            "administrateur": { "email": email, "mot_de_passe": "une phrase de passe longue", "nom": "Admin" }
+            "administrateur": { "email": email, "mot_de_passe": "une phrase de passe longue 7", "nom": "Admin" }
         })
     }
 }
@@ -147,18 +148,21 @@ async fn premier_administrateur_cree_une_seule_fois_par_le_poste_active() {
     assert!(r.get("jetons").is_none(), "aucune session sans administrateur");
 
     let route = "/api/v1/licences/administrateur";
-    let admin = |courriel: &str| json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue", "nom": "Directeur" });
+    let admin = |courriel: &str| json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue 7", "nom": "Directeur" });
     // sans preuve, ou preuve d'un appareil inconnu : refus
     let (s, r) = appel(&e, "POST", route, Some(admin(&email())), &[]).await;
     assert_eq!(r["code"], "preuve_appareil_invalide", "{s} {r}");
     let intrus = Appareil::nouveau();
     let (_, r) = appel(&e, "POST", route, Some(admin(&email())), &[("dpop", intrus.dpop("POST", route))]).await;
     assert_eq!(r["code"], "preuve_appareil_invalide");
-    // mot de passe faible : refusé avant toute écriture
-    let mut faible = admin(&email());
-    faible["mot_de_passe"] = json!("court");
-    let (s, _) = appel(&e, "POST", route, Some(faible), &[("dpop", a.dpop("POST", route))]).await;
-    assert_ne!(s, StatusCode::CREATED);
+    // mot de passe faible : refusé avant toute écriture, par la règle partagée
+    // (D-007) : trop court, courant même déguisé, suite, nom du produit
+    for mdp in ["court", "Motdepasse2026!", "P@ssw0rd12345", "azertyuiop123", "Stardust2026!!", "une phrase sans chiffre"] {
+        let mut faible = admin(&email());
+        faible["mot_de_passe"] = json!(mdp);
+        let (s, r) = appel(&e, "POST", route, Some(faible), &[("dpop", a.dpop("POST", route))]).await;
+        assert_eq!((s, r["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("validation")), "{mdp} : {r}");
+    }
 
     // 40 demandes simultanées du poste activé : exactement une réussit
     let mut taches = Vec::new();
@@ -194,7 +198,7 @@ async fn premier_administrateur_refuse_si_l_organisation_en_a_deja_un() {
     let (s, _) = activer(&e, &a, &cle, &email()).await;
     assert_eq!(s, StatusCode::CREATED);
     let route = "/api/v1/licences/administrateur";
-    let corps = json!({ "email": email(), "mot_de_passe": "une phrase de passe longue", "nom": "Second" });
+    let corps = json!({ "email": email(), "mot_de_passe": "une phrase de passe longue 7", "nom": "Second" });
     let (s, r) = appel(&e, "POST", route, Some(corps), &[("dpop", a.dpop("POST", route))]).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
     assert_eq!(r["code"], "permission_refusee");
@@ -384,12 +388,12 @@ async fn connexion_verrouillage_progressif_et_message_unique() {
     let (s_faux, r_faux) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "x" })), &[]).await;
     assert_eq!((s_inconnu, &r_inconnu["detail"]), (s_faux, &r_faux["detail"]), "pas d'énumération des comptes");
     // le bon mot de passe fonctionne avant le seuil
-    let (s, _) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await;
+    let (s, _) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue 7" })), &[]).await;
     assert_eq!(s, StatusCode::OK);
     for _ in 0..5 {
         appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "x" })), &[]).await;
     }
-    let (s, r) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await;
+    let (s, r) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue 7" })), &[]).await;
     assert_eq!((s, r["code"].as_str()), (StatusCode::LOCKED, Some("compte_verrouille")));
 }
 
@@ -538,7 +542,7 @@ async fn les_valeurs_sensibles_sont_scellees_au_repos_et_rendues_au_poste() {
 async fn admin_plateforme(e: &Etat) -> (String, Vec<u8>) {
     let courriel = email();
     let secret = crypto::aleatoire::<20>().to_vec();
-    let hache = stardust_server::v1::auth::hacher("une phrase de passe longue".into()).await.unwrap();
+    let hache = stardust_server::v1::auth::hacher("une phrase de passe longue 7".into()).await.unwrap();
     sqlx::query("INSERT INTO plateforme.personne (id, typ, email, hache_mdp, nom, totp_secret_chiffre) VALUES ($1, 'plateforme', $2, $3, 'Agence', $4)")
         .bind(Uuid::now_v7()).bind(&courriel).bind(hache).bind(crypto::chiffrer(&e.cfg.cle_chiffrement, &secret))
         .execute(&e.pool).await.unwrap();
@@ -555,7 +559,7 @@ async fn la_plateforme_exige_un_second_facteur_non_rejouable() {
     let e = etat().await;
     let (courriel, secret) = admin_plateforme(&e).await;
     let p = "/api/v1/auth/connexion";
-    let (s, r) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await;
+    let (s, r) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue 7" })), &[]).await;
     assert_eq!(s, StatusCode::ACCEPTED, "le mot de passe seul ne donne pas de jetons : {r}");
     assert!(r.get("jeton_acces").is_none());
     let defi = r["defi"].as_str().unwrap().to_string();
@@ -569,7 +573,7 @@ async fn la_plateforme_exige_un_second_facteur_non_rejouable() {
     let jeton = r["jeton_acces"].as_str().unwrap().to_string();
     // défi rejoué, et même code rejoué avec un nouveau défi : refusés
     assert_eq!(appel(&e, "POST", "/api/v1/auth/2fa", Some(json!({ "defi": defi, "code": c })), &[]).await.0, StatusCode::UNAUTHORIZED);
-    let (_, r) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await;
+    let (_, r) = appel(&e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue 7" })), &[]).await;
     let defi2 = r["defi"].as_str().unwrap();
     assert_eq!(appel(&e, "POST", "/api/v1/auth/2fa", Some(json!({ "defi": defi2, "code": c })), &[]).await.0, StatusCode::UNAUTHORIZED);
     // le jeton obtenu permet de créer une licence ; la clé n'est rendue qu'une fois
@@ -620,7 +624,7 @@ type RoleEssai<'a> = (&'a [(&'a str, &'a str)], &'a str, Option<Uuid>);
 async fn compte(e: &Etat, org: &str, role: Option<RoleEssai<'_>>) -> (Uuid, String) {
     let org = Uuid::parse_str(org).unwrap();
     let (id, courriel) = (Uuid::now_v7(), email());
-    let hache = stardust_server::v1::auth::hacher("une phrase de passe longue".into()).await.unwrap();
+    let hache = stardust_server::v1::auth::hacher("une phrase de passe longue 7".into()).await.unwrap();
     let mut tx = e.pool.begin().await.unwrap();
     sqlx::query("SELECT set_config('djecore.organisation_id', $1, true)").bind(org.to_string()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO plateforme.personne (id, organisation_id, typ, email, hache_mdp, nom) VALUES ($1, $2, 'utilisateur', $3, $4, 'X')")
@@ -641,7 +645,7 @@ async fn compte(e: &Etat, org: &str, role: Option<RoleEssai<'_>>) -> (Uuid, Stri
 }
 
 async fn connecter(e: &Arc<Etat>, courriel: &str) -> (StatusCode, Value) {
-    appel(e, "POST", "/api/v1/auth/connexion", Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[]).await
+    appel(e, "POST", "/api/v1/auth/connexion", Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue 7" })), &[]).await
 }
 
 #[tokio::test]
@@ -723,6 +727,27 @@ async fn enrolement_dans_la_limite_puis_revocation() {
     let l1: stardust_contrat::licence::ListeRevocations = crypto::verifier(r["liste"].as_str().unwrap(), &e.cfg.cle_licences, "revocations+jwt").unwrap();
     assert_eq!(l1.serie, 1);
     assert_eq!(l1.appareils, vec![rb["appareil_id"].as_str().unwrap().to_string()]);
+
+    // statut signé (8.5), sur la seule preuve du poste : le poste révoqué
+    // l'apprend sans session ; un poste actif aussi ; une clé inconnue, non.
+    let ps = "/api/v1/appareils/statut";
+    let statut = |n: &Appareil| {
+        let h = vec![("dpop", n.dpop("POST", ps))];
+        let e = e.clone();
+        async move { appel(&e, "POST", ps, None, &h).await }
+    };
+    let lire = |r: &Value| -> stardust_contrat::licence::StatutAppareil {
+        crypto::verifier(r["statut"].as_str().unwrap(), &e.cfg.cle_licences, stardust_contrat::licence::TYP_STATUT_APPAREIL).unwrap()
+    };
+    let (s, r) = statut(&b).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let sb = lire(&r);
+    assert!(sb.revoque, "{sb:?}");
+    assert_eq!(sb.appareil_id, rb["appareil_id"].as_str().unwrap());
+    let (_, r) = statut(&c).await;
+    assert!(!lire(&r).revoque, "poste actif");
+    assert_eq!(statut(&Appareil::nouveau()).await.0, StatusCode::NOT_FOUND, "clé inconnue");
+    assert_eq!(appel(&e, "POST", ps, None, &[]).await.1["code"], "preuve_appareil_invalide", "sans preuve");
 
     // révoquer le poste de l'administrateur coupe son accès à la requête suivante
     let chemin_a = format!("/api/v1/appareils/{}", r_appareil(&e, &a).await);
@@ -825,7 +850,7 @@ async fn recuperation_de_compte_complete_et_sure() {
     let pt = "/api/v1/recuperation/terminer";
     let (s, _) = appel(&e, "POST", pt, Some(json!({ "jeton_recuperation": jeton, "nouveau_mot_de_passe": "court" })), &[]).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
-    let nouveau = "un tout nouveau mot de passe";
+    let nouveau = "un tout nouveau mot de passe 7";
     assert_eq!(appel(&e, "POST", pt, Some(json!({ "jeton_recuperation": jeton, "nouveau_mot_de_passe": nouveau })), &[]).await.0, StatusCode::NO_CONTENT);
     assert_eq!(appel(&e, "POST", pt, Some(json!({ "jeton_recuperation": jeton, "nouveau_mot_de_passe": nouveau })), &[]).await.0, StatusCode::UNAUTHORIZED, "jeton à usage unique");
     // anciennes sessions révoquées ; nouveau mot de passe actif, ancien refusé
@@ -862,7 +887,7 @@ async fn un_compte_plateforme_ne_peut_pas_etre_recupere() {
 async fn compte_sur_poste(e: &Arc<Etat>, org: &str, a: &Appareil, permissions: &[(&str, &str)]) -> String {
     let (_, courriel) = compte(e, org, Some((permissions, "organisation", None))).await;
     let p = "/api/v1/auth/connexion";
-    let (s, r) = appel(e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue" })), &[("dpop", a.dpop("POST", p))]).await;
+    let (s, r) = appel(e, "POST", p, Some(json!({ "email": courriel, "mot_de_passe": "une phrase de passe longue 7" })), &[("dpop", a.dpop("POST", p))]).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     r["jeton_acces"].as_str().unwrap().to_string()
 }

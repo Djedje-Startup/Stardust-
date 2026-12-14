@@ -65,7 +65,7 @@ async fn main() {
             std::io::stdin().read_line(&mut mdp).unwrap_or_else(|e| quitter(&e.to_string()));
             let mdp = mdp.trim_end_matches(['\r', '\n']).to_string();
             let email = auth::normaliser_email(email).unwrap_or_else(|_| quitter("e-mail invalide"));
-            auth::valider_mot_de_passe(&mdp).unwrap_or_else(|_| quitter("mot de passe trop faible (12 caractères au moins)"));
+            auth::valider_mot_de_passe(&mdp).unwrap_or_else(|_| quitter("mot de passe trop faible : 12 caractères au moins, une lettre et un chiffre, ni mot de passe courant ni suite"));
             let hache = auth::hacher(mdp).await.unwrap_or_else(|_| quitter("hachage impossible"));
             let cle_chiffrement = std::env::var("STARDUST_CLE_CHIFFREMENT").ok().and_then(|v| crypto::de_b64(v.trim()))
                 .filter(|c| c.len() == 32).unwrap_or_else(|| quitter("STARDUST_CLE_CHIFFREMENT absente ou invalide"));

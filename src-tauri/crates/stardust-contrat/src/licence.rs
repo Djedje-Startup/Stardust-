@@ -213,6 +213,33 @@ pub struct ReponseRevocations {
     pub liste: String,
 }
 
+/// Type JWS du statut signé d'un poste.
+pub const TYP_STATUT_APPAREIL: &str = "statut-appareil+jwt";
+
+/// Réclamations du statut signé d'un poste (spécification 8.5). Signé par la
+/// clé des licences : un poste révoqué, ou dont la licence est révoquée, qui
+/// n'a plus de session (toutes refusées), l'apprend quand même et coupe
+/// l'accès hors ligne sans attendre l'échéance de revalidation. Une révocation
+/// n'est jamais annulée : rejouer un statut « révoqué » ne nuit qu'au poste
+/// déjà révoqué.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatutAppareil {
+    pub appareil_id: String,
+    pub organisation_id: String,
+    /// Empreinte de la clé du poste (celle de la preuve DPoP).
+    pub jkt: String,
+    pub revoque: bool,
+    pub emis_le: i64,
+}
+
+/// `POST /appareils/statut` — preuve du poste seule (DPoP), sans jeton.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReponseStatutAppareil {
+    pub statut: String,
+}
+
 /// Montant : chaîne décimale + devise ISO 4217 (spécification 6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

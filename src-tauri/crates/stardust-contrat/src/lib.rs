@@ -11,6 +11,7 @@
 pub mod auth;
 pub mod erreur;
 pub mod licence;
+pub mod mot_de_passe;
 pub mod sync;
 
 /// Préfixe de toutes les routes de la version 1.
