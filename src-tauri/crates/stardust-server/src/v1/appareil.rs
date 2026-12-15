@@ -5,7 +5,7 @@ use super::auth::auditer;
 use super::crypto;
 use super::erreur::{ErreurApi, Resultat};
 use super::licence::jeton_licence;
-use super::permission::{exiger, Portee};
+use super::permission::{a_permission, exiger, Portee};
 use super::principal::{maintenant, preuve_optionnelle, Principal, PrincipalAppareil};
 use super::{Corps, Etat};
 use axum::extract::{OriginalUri, Path, State};
@@ -87,6 +87,58 @@ pub async fn enroler(
     tx.commit().await?;
     let jeton = jeton_licence(&etat, licence_id, org, appareil_id, &preuve.jkt, &empreinte, super::licence::Droits { offre, modules, expire_le });
     Ok((statut, Json(ReponseEnrolement { appareil_id: appareil_id.to_string(), jeton_licence: jeton })))
+}
+
+/// `GET /appareils` — postes de SON organisation (actifs d'abord, puis du
+/// plus récent au plus ancien), sans clé ni empreinte. Ouvert à qui peut
+/// enrôler ou retirer un poste : c'est la liste sur laquelle il agit.
+pub async fn lister(State(etat): State<Arc<Etat>>, p: Principal) -> Resultat<Json<ListePostes>> {
+    let Some(org) = p.organisation_id else { return Err(ErreurApi::introuvable()) };
+    let mut tx = etat.pool.begin().await?;
+    let mut permis = false;
+    for action in ["revoquer", "enroler"] {
+        permis = permis || a_permission(&mut tx, &etat.cfg.registre, org, p.personne_id, "noyau.appareils", action, Portee::Organisation).await?;
+    }
+    if !permis {
+        return Err(ErreurApi::new(CodeErreur::PermissionRefusee, "Vous n'avez pas la permission de faire cette action."));
+    }
+    /// (id, nom, enrole_le, revoque_le)
+    type LignePoste = (Uuid, String, DateTime<Utc>, Option<DateTime<Utc>>);
+    let lignes: Vec<LignePoste> = sqlx::query_as(
+        "SELECT id, nom, enrole_le, revoque_le FROM plateforme.appareil WHERE organisation_id = $1
+          ORDER BY (revoque_le IS NOT NULL), enrole_le DESC, id DESC",
+    )
+    .bind(org)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Même licence que l'enrôlement : la valide qui expire le plus tard.
+    let licence: Option<(i32, i64)> = sqlx::query_as(
+        "SELECT l.appareils_max, (SELECT count(*) FROM plateforme.appareil a WHERE a.licence_id = l.id AND a.revoque_le IS NULL)
+           FROM plateforme.licence l
+          WHERE l.organisation_id = $1 AND l.revoquee_le IS NULL AND l.expire_le > now()
+          ORDER BY l.expire_le DESC LIMIT 1",
+    )
+    .bind(org)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let (actifs, appareils_max) = match licence {
+        Some((max, actifs)) => (actifs, Some(max)),
+        None => (lignes.iter().filter(|l| l.3.is_none()).count() as i64, None),
+    };
+    Ok(Json(ListePostes {
+        elements: lignes
+            .into_iter()
+            .map(|(id, nom, enrole_le, revoque_le)| PosteOrganisation {
+                appareil_id: id.to_string(),
+                nom,
+                enrole_le: enrole_le.to_rfc3339(),
+                revoque_le: revoque_le.map(|d| d.to_rfc3339()),
+            })
+            .collect(),
+        actifs,
+        appareils_max,
+    }))
 }
 
 /// `DELETE /appareils/{id}` — révoque un poste de SON organisation ; ses

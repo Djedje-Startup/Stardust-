@@ -201,6 +201,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/api/v1/licences/administrateur", "preuve_appareil"),
     ("POST", "/api/v1/licences/jeton", "appareil"),
     ("GET", "/api/v1/licences/revocations", "appareil"),
+    ("GET", "/api/v1/appareils", "noyau.appareils:enroler ou noyau.appareils:revoquer"),
     ("POST", "/api/v1/appareils/enroler", "noyau.appareils:enroler"),
     ("POST", "/api/v1/appareils/statut", "preuve_appareil"),
     ("DELETE", "/api/v1/appareils/:id", "noyau.appareils:revoquer"),
@@ -228,6 +229,7 @@ pub fn routeur(etat: Arc<Etat>) -> Router {
         .route("/licences/administrateur", post(licence::premier_administrateur))
         .route("/licences/jeton", post(licence::renouveler))
         .route("/licences/revocations", get(appareil::revocations))
+        .route("/appareils", get(appareil::lister))
         .route("/appareils/enroler", post(appareil::enroler))
         .route("/appareils/statut", post(appareil::statut))
         .route("/appareils/:id", delete(appareil::revoquer))

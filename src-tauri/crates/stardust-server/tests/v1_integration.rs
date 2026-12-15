@@ -789,6 +789,63 @@ async fn une_machine_dont_le_poste_est_revoque_peut_etre_enrolee_a_nouveau() {
     assert_eq!(enroler(&troisieme).await.0, StatusCode::UNPROCESSABLE_ENTITY, "un seul poste actif par machine et par licence");
 }
 
+/// `GET /appareils` : les postes de SON organisation seulement, actifs
+/// d'abord, sans clé ni empreinte ; ouvert à qui peut enrôler ou retirer.
+#[tokio::test]
+async fn liste_des_postes_de_son_organisation_seulement() {
+    let e = etat().await;
+    let a = Appareil::nouveau();
+    let (_, r) = activer(&e, &a, &licence(&e, "ok").await, &email()).await; // offre : 3 postes
+    let org = r["organisation_id"].as_str().unwrap().to_string();
+    let jeton = r["jetons"]["jeton_acces"].as_str().unwrap().to_string();
+    let p = "/api/v1/appareils/enroler";
+    let mut ids = Vec::new();
+    for (n, nom) in [(Appareil::nouveau(), "Secrétariat"), (Appareil::nouveau(), "Comptabilité")] {
+        let corps = json!({ "cle_publique": crypto::b64(n.paire.public_key().as_ref()), "empreinte_materielle": crypto::b64(&n.empreinte), "nom": nom });
+        let (s, r) = appel(&e, "POST", p, Some(corps), &[("authorization", format!("Bearer {jeton}")), ("dpop", n.dpop("POST", p))]).await;
+        assert_eq!(s, StatusCode::CREATED, "{r}");
+        ids.push(r["appareil_id"].as_str().unwrap().to_string());
+    }
+    let retire = format!("/api/v1/appareils/{}", ids[0]);
+    assert_eq!(appel(&e, "DELETE", &retire, None, &[("authorization", format!("Bearer {jeton}"))]).await.0, StatusCode::NO_CONTENT);
+
+    let liste = "/api/v1/appareils";
+    let (s, r) = appel(&e, "GET", liste, None, &[("authorization", format!("Bearer {jeton}"))]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let l: stardust_contrat::licence::ListePostes = serde_json::from_value(r.clone()).unwrap();
+    assert_eq!((l.actifs, l.appareils_max), (2, Some(3)), "le poste retiré libère sa place");
+    assert_eq!(l.elements.len(), 3);
+    assert!(l.elements[..2].iter().all(|x| x.revoque_le.is_none()), "actifs d'abord : {r}");
+    assert_eq!((l.elements[2].appareil_id.as_str(), l.elements[2].nom.as_str()), (ids[0].as_str(), "Secrétariat"));
+    assert!(l.elements[2].revoque_le.is_some());
+    for poste in r["elements"].as_array().unwrap() {
+        let mut champs: Vec<&str> = poste.as_object().unwrap().keys().map(String::as_str).collect();
+        champs.sort();
+        assert_eq!(champs, ["appareil_id", "enrole_le", "nom", "revoque_le"], "ni clé ni empreinte");
+    }
+
+    // Une autre organisation ne voit que son propre poste.
+    let (_, autre) = activer(&e, &Appareil::nouveau(), &licence(&e, "ok").await, &email()).await;
+    let ja = autre["jetons"]["jeton_acces"].as_str().unwrap();
+    let (_, r) = appel(&e, "GET", liste, None, &[("authorization", format!("Bearer {ja}"))]).await;
+    let la: stardust_contrat::licence::ListePostes = serde_json::from_value(r).unwrap();
+    assert_eq!(la.elements.len(), 1);
+    let id_a = r_appareil(&e, &a).await.to_string();
+    assert!(la.elements.iter().all(|x| !ids.contains(&x.appareil_id) && x.appareil_id != id_a));
+
+    // Qui peut seulement enrôler voit la liste ; sans permission de postes : 403 ; sans jeton : 401.
+    let (_, enroleur) = compte(&e, &org, Some((&[("noyau.appareils", "enroler")], "organisation", None))).await;
+    let (_, r) = connecter(&e, &enroleur).await;
+    let je = r["jeton_acces"].as_str().unwrap();
+    assert_eq!(appel(&e, "GET", liste, None, &[("authorization", format!("Bearer {je}"))]).await.0, StatusCode::OK);
+    let (_, lecteur) = compte(&e, &org, Some((&[], "organisation", None))).await;
+    let (_, r) = connecter(&e, &lecteur).await;
+    let jl = r["jeton_acces"].as_str().unwrap();
+    let (s, r) = appel(&e, "GET", liste, None, &[("authorization", format!("Bearer {jl}"))]).await;
+    assert_eq!((s, r["code"].as_str()), (StatusCode::FORBIDDEN, Some("permission_refusee")));
+    assert_eq!(appel(&e, "GET", liste, None, &[]).await.0, StatusCode::UNAUTHORIZED);
+}
+
 async fn r_appareil(e: &Etat, a: &Appareil) -> Uuid {
     sqlx::query_scalar("SELECT id FROM plateforme.appareil WHERE jkt = $1")
         .bind(crypto::jkt(a.paire.public_key().as_ref())).fetch_one(&e.pool).await.unwrap()

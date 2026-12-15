@@ -187,6 +187,32 @@ pub struct ReponseEnrolement {
     pub jeton_licence: String,
 }
 
+/// Un poste de l'organisation, tel que `GET /appareils` le montre : ni clé,
+/// ni empreinte matérielle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PosteOrganisation {
+    pub appareil_id: String,
+    pub nom: String,
+    /// RFC 3339.
+    pub enrole_le: String,
+    /// RFC 3339 ; absent tant que le poste n'est pas retiré.
+    pub revoque_le: Option<String>,
+}
+
+/// Réponse de `GET /appareils` : les postes de l'organisation du demandeur,
+/// actifs d'abord, puis du plus récent au plus ancien.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListePostes {
+    pub elements: Vec<PosteOrganisation>,
+    /// Postes actifs comptés dans la limite de la licence en cours (tous les
+    /// postes actifs de l'organisation s'il n'y en a pas).
+    pub actifs: i64,
+    /// Limite de postes de la licence en cours ; absente sans licence valide.
+    pub appareils_max: Option<i32>,
+}
+
 /// Réponse de `POST /licences/jeton`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
